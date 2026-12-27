@@ -1,0 +1,642 @@
+"""SQLite persistence for live reports, option snapshots, users and alert delivery."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+from market.contracts import Candle, QuoteTick
+
+
+class LiveStore:
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.db_path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS option_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    captured_at INTEGER NOT NULL,
+                    index_name TEXT NOT NULL,
+                    expiry TEXT NOT NULL,
+                    underlying REAL,
+                    strike REAL NOT NULL,
+                    option_type TEXT NOT NULL,
+                    oi INTEGER,
+                    volume INTEGER,
+                    ltp REAL,
+                    iv REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_option_history
+                ON option_snapshots(index_name, expiry, captured_at, strike, option_type);
+
+                CREATE TABLE IF NOT EXISTS market_candles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    provider_symbol TEXT NOT NULL,
+                    provider_instrument_id TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    source_timestamp INTEGER NOT NULL,
+                    collected_at INTEGER NOT NULL,
+                    open REAL NOT NULL,
+                    high REAL NOT NULL,
+                    low REAL NOT NULL,
+                    close REAL NOT NULL,
+                    volume INTEGER,
+                    open_interest INTEGER,
+                    is_complete INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    UNIQUE(provider_instrument_id, timeframe, source_timestamp)
+                );
+                CREATE INDEX IF NOT EXISTS idx_market_candles
+                ON market_candles(canonical_symbol, timeframe, source_timestamp);
+
+                CREATE TABLE IF NOT EXISTS market_ticks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    provider_symbol TEXT NOT NULL,
+                    provider_instrument_id TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    source_timestamp INTEGER NOT NULL,
+                    collected_at INTEGER NOT NULL,
+                    ltp REAL,
+                    bid REAL,
+                    ask REAL,
+                    volume INTEGER,
+                    open_interest INTEGER,
+                    source TEXT NOT NULL,
+                    UNIQUE(provider_instrument_id, source_timestamp)
+                );
+                CREATE INDEX IF NOT EXISTS idx_market_ticks
+                ON market_ticks(canonical_symbol, source_timestamp);
+
+                CREATE TABLE IF NOT EXISTS market_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    index_name TEXT NOT NULL,
+                    candle_timestamp INTEGER NOT NULL,
+                    captured_at INTEGER NOT NULL,
+                    report_json TEXT NOT NULL,
+                    UNIQUE(index_name, candle_timestamp)
+                );
+                CREATE INDEX IF NOT EXISTS idx_market_reports
+                ON market_reports(index_name, candle_timestamp, captured_at);
+
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS news_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_timestamp INTEGER NOT NULL,
+                    collected_at INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    source_url TEXT,
+                    event_hash TEXT NOT NULL UNIQUE,
+                    event_type TEXT,
+                    affected_assets TEXT NOT NULL,
+                    sentiment TEXT,
+                    impact_level TEXT,
+                    summary TEXT,
+                    confidence REAL,
+                    raw_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_news_events_time
+                ON news_events(event_timestamp, impact_level);
+
+                CREATE TABLE IF NOT EXISTS technical_features (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    source_timestamp INTEGER NOT NULL,
+                    detector_id TEXT NOT NULL,
+                    detector_version TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    strength REAL NOT NULL,
+                    confidence REAL NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    UNIQUE(canonical_symbol, timeframe, source_timestamp, detector_id, detector_version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_technical_features
+                ON technical_features(canonical_symbol, timeframe, source_timestamp);
+
+                CREATE TABLE IF NOT EXISTS market_signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    source_timestamp INTEGER NOT NULL,
+                    captured_at INTEGER NOT NULL,
+                    signal_type TEXT NOT NULL,
+                    direction TEXT,
+                    setup TEXT,
+                    score REAL NOT NULL,
+                    calibrated_probability REAL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE(canonical_symbol, timeframe, source_timestamp, setup)
+                );
+
+                CREATE TABLE IF NOT EXISTS trade_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_id INTEGER REFERENCES market_signals(id),
+                    paper_trade INTEGER NOT NULL DEFAULT 1,
+                    entry_price REAL,
+                    exit_price REAL,
+                    stop_loss REAL,
+                    target REAL,
+                    opened_at INTEGER,
+                    closed_at INTEGER,
+                    pnl REAL,
+                    r_multiple REAL,
+                    outcome_status TEXT,
+                    costs_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS alert_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_key TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    sent_at INTEGER,
+                    status TEXT NOT NULL,
+                    payload_json TEXT,
+                    error TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS alert_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_key TEXT NOT NULL UNIQUE,
+                    index_name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    message TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS alert_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_id INTEGER NOT NULL REFERENCES alert_outbox(id),
+                    chat_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    UNIQUE(alert_id, chat_id)
+                );
+                CREATE TABLE IF NOT EXISTS telegram_users (
+                    chat_id TEXT PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    status TEXT NOT NULL CHECK(status IN ('PENDING','APPROVED','REJECTED')),
+                    registered_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            connection.execute(
+                """INSERT INTO schema_meta(key, value, updated_at)
+                   VALUES ('schema_version', '2', ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                   value=excluded.value, updated_at=excluded.updated_at""",
+                (int(time.time()),),
+            )
+            delivery_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(alert_deliveries)")
+            }
+            if "next_attempt_at" not in delivery_columns:
+                connection.execute(
+                    "ALTER TABLE alert_deliveries ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0"
+                )
+
+    def save_news_event(self, event_hash: str, event: dict[str, Any]) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO news_events
+                   (event_timestamp,collected_at,source,source_url,event_hash,event_type,
+                    affected_assets,sentiment,impact_level,summary,confidence,raw_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(event["event_timestamp_ms"]),
+                    int(event.get("collected_at_ms") or time.time() * 1000),
+                    event["source"],
+                    event.get("source_url"),
+                    event_hash,
+                    event.get("event_type"),
+                    json.dumps(event.get("affected_assets", []), separators=(",", ":")),
+                    event.get("sentiment"),
+                    event.get("impact_level"),
+                    event.get("summary"),
+                    event.get("confidence"),
+                    json.dumps(event.get("raw", {}), separators=(",", ":")),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def save_report(self, report: dict[str, Any]) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO market_reports
+                   (index_name, candle_timestamp, captured_at, report_json)
+                   VALUES (?, ?, ?, ?)""",
+                (
+                    report["index_name"],
+                    report["candle_timestamp"],
+                    int(time.time()),
+                    json.dumps(report, separators=(",", ":")),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def latest_report(self, index_name: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT report_json FROM market_reports WHERE index_name=? ORDER BY candle_timestamp DESC LIMIT 1",
+                (index_name,),
+            ).fetchone()
+        return json.loads(row["report_json"]) if row else None
+
+    def get_latest_reports(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT report_json FROM market_reports ORDER BY captured_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [json.loads(row["report_json"]) for row in rows]
+
+    def create_alert(self, alert_key: str, index_name: str, message: str) -> int | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO alert_outbox
+                   (alert_key, index_name, created_at, message)
+                   VALUES (?, ?, ?, ?)""",
+                (alert_key, index_name, int(time.time()), message),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return int(cursor.lastrowid)
+
+    def pending_alerts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, alert_key, index_name, message, attempts
+                   FROM alert_outbox WHERE status = 'pending'
+                   ORDER BY id LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def prepare_alert_deliveries(self, alert_id: int, recipients: list[str]) -> None:
+        with self._connect() as connection:
+            connection.executemany(
+                "INSERT OR IGNORE INTO alert_deliveries(alert_id,chat_id) VALUES (?,?)",
+                [(alert_id, chat_id) for chat_id in recipients],
+            )
+
+    def pending_deliveries(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT d.id AS delivery_id,d.alert_id,d.chat_id,a.message
+                   FROM alert_deliveries d JOIN alert_outbox a ON a.id=d.alert_id
+                         WHERE d.status='pending' AND d.next_attempt_at <= ?
+                         ORDER BY d.id LIMIT ?""",
+                     (int(time.time()), limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_delivery_sent(self, delivery_id: int) -> None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT alert_id FROM alert_deliveries WHERE id=?", (delivery_id,)
+            ).fetchone()
+            connection.execute(
+                "UPDATE alert_deliveries SET status='sent',attempts=attempts+1,next_attempt_at=0,last_error=NULL WHERE id=?",
+                (delivery_id,),
+            )
+            if row:
+                pending = connection.execute(
+                    "SELECT 1 FROM alert_deliveries WHERE alert_id=? AND status!='sent' LIMIT 1",
+                    (row["alert_id"],),
+                ).fetchone()
+                if pending is None:
+                    connection.execute(
+                        "UPDATE alert_outbox SET status='sent' WHERE id=?",
+                        (row["alert_id"],),
+                    )
+
+    def mark_delivery_failed(self, delivery_id: int, error_type: str) -> None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT attempts FROM alert_deliveries WHERE id=?", (delivery_id,)
+            ).fetchone()
+            attempts = int(row["attempts"]) + 1 if row else 1
+            retry_after = min(300, 5 * (2 ** min(attempts - 1, 6)))
+            connection.execute(
+                "UPDATE alert_deliveries SET attempts=?,next_attempt_at=?,last_error=? WHERE id=?",
+                (attempts, int(time.time()) + retry_after, error_type[:120], delivery_id),
+            )
+
+    def mark_alert_sent(self, alert_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE alert_outbox SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?",
+                (alert_id,),
+            )
+
+    def mark_alert_failed(self, alert_id: int, error_type: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE alert_outbox SET attempts=attempts+1, last_error=?
+                   WHERE id=?""",
+                (error_type[:120], alert_id),
+            )
+
+    def save_option_snapshot(
+        self,
+        index_name: str,
+        expiry: str,
+        underlying: float,
+        strikes: list[dict[str, Any]],
+        captured_at: int | None = None,
+    ) -> dict[tuple[float, str], int]:
+        """Persist a chain and return OI deltas against the most recent prior snapshot."""
+        timestamp = captured_at or int(time.time())
+        rows: list[tuple[Any, ...]] = []
+        with self._connect() as connection:
+            previous_time = connection.execute(
+                """SELECT MAX(captured_at) FROM option_snapshots
+                   WHERE index_name=? AND expiry=? AND captured_at < ?""",
+                (index_name, expiry, timestamp),
+            ).fetchone()[0]
+            previous: dict[tuple[float, str], int] = {}
+            if previous_time is not None:
+                previous_rows = connection.execute(
+                    """SELECT strike, option_type, oi FROM option_snapshots
+                       WHERE index_name=? AND expiry=? AND captured_at=?""",
+                    (index_name, expiry, previous_time),
+                ).fetchall()
+                previous = {
+                    (float(row["strike"]), row["option_type"]): int(row["oi"] or 0)
+                    for row in previous_rows
+                }
+
+            for strike_row in strikes:
+                raw_strike = strike_row.get("strike")
+                if raw_strike is None:
+                    continue
+                strike = float(raw_strike) / 100
+                for option_type, key in (("CE", "ce"), ("PE", "pe")):
+                    leg = strike_row.get(key)
+                    if not leg:
+                        continue
+                    ltp_raw = leg.get("last_trade_price")
+                    rows.append((
+                        timestamp,
+                        index_name,
+                        expiry,
+                        underlying,
+                        strike,
+                        option_type,
+                        int(leg.get("open_interest") or 0),
+                        int(leg.get("volume_today") or 0),
+                        float(ltp_raw) / 100 if ltp_raw is not None else None,
+                        leg.get("implied_volatility"),
+                    ))
+
+            if rows:
+                connection.executemany(
+                    """INSERT INTO option_snapshots
+                       (captured_at,index_name,expiry,underlying,strike,option_type,oi,volume,ltp,iv)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    rows,
+                )
+        current = {
+            (float(row[4]), row[5]): int(row[6] or 0)
+            for row in rows
+        }
+        return {
+            key: value - previous[key]
+            for key, value in current.items()
+            if key in previous
+        }
+
+    def register_user(
+        self,
+        chat_id: str,
+        username: str | None,
+        first_name: str | None,
+        approved: bool = False,
+    ) -> str:
+        now = int(time.time())
+        status = "APPROVED" if approved else "PENDING"
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO telegram_users
+                   (chat_id,username,first_name,status,registered_at,updated_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(chat_id) DO UPDATE SET
+                   username=excluded.username, first_name=excluded.first_name,
+                   status=CASE WHEN telegram_users.status='APPROVED' THEN 'APPROVED'
+                               ELSE excluded.status END,
+                   updated_at=excluded.updated_at""",
+                (chat_id, username, first_name, status, now, now),
+            )
+            row = connection.execute(
+                "SELECT status FROM telegram_users WHERE chat_id=?", (chat_id,)
+            ).fetchone()
+        return str(row["status"])
+
+    def user_status(self, chat_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT status FROM telegram_users WHERE chat_id=?", (chat_id,)
+            ).fetchone()
+        return str(row["status"]) if row else None
+
+    def list_users(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if status:
+                rows = connection.execute(
+                    "SELECT chat_id,username,first_name,status,registered_at FROM telegram_users WHERE status=? ORDER BY registered_at",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT chat_id,username,first_name,status,registered_at FROM telegram_users ORDER BY registered_at"
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_user_status(self, chat_id: str, status: str) -> bool:
+        if status not in {"APPROVED", "REJECTED", "PENDING"}:
+            raise ValueError("Unsupported user status")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE telegram_users SET status=?, updated_at=? WHERE chat_id=?",
+                (status, int(time.time()), chat_id),
+            )
+            return cursor.rowcount > 0
+
+    def save_candle(self, candle: Candle) -> bool:
+        instrument = candle.instrument
+        source_timestamp = int(candle.source_timestamp.timestamp() * 1000)
+        collected_at = int(candle.collected_at.timestamp() * 1000)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO market_candles
+                   (canonical_symbol,provider_symbol,provider_instrument_id,exchange,timeframe,
+                    source_timestamp,collected_at,open,high,low,close,volume,open_interest,
+                    is_complete,source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    instrument.canonical_symbol,
+                    instrument.provider_symbol,
+                    instrument.provider_instrument_id,
+                    instrument.exchange,
+                    candle.timeframe,
+                    source_timestamp,
+                    collected_at,
+                    candle.open,
+                    candle.high,
+                    candle.low,
+                    candle.close,
+                    candle.volume,
+                    candle.open_interest,
+                    1 if candle.is_complete else 0,
+                    candle.source,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def save_detections(
+        self,
+        canonical_symbol: str,
+        timeframe: str,
+        source_timestamp_ms: int,
+        detections: Iterable[Any],
+    ) -> int:
+        rows = []
+        for detection in detections:
+            evidence = getattr(detection, "evidence", {})
+            rows.append((
+                canonical_symbol,
+                timeframe,
+                source_timestamp_ms,
+                detection.detector_id,
+                detection.detector_version,
+                detection.category,
+                detection.direction,
+                float(detection.strength),
+                float(detection.confidence),
+                json.dumps(evidence, separators=(",", ":")),
+            ))
+        if not rows:
+            return 0
+        with self._connect() as connection:
+            cursor = connection.executemany(
+                """INSERT OR IGNORE INTO technical_features
+                   (canonical_symbol,timeframe,source_timestamp,detector_id,detector_version,
+                    category,direction,strength,confidence,evidence_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+            return cursor.rowcount
+
+    def save_signal(self, signal: dict[str, Any]) -> int | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO market_signals
+                   (canonical_symbol,timeframe,source_timestamp,captured_at,signal_type,direction,
+                    setup,score,calibrated_probability,payload_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    signal["canonical_symbol"],
+                    signal["timeframe"],
+                    int(signal["source_timestamp_ms"]),
+                    int(signal.get("captured_at_ms") or time.time() * 1000),
+                    signal["signal_type"],
+                    signal.get("direction"),
+                    signal["setup"],
+                    float(signal["score"]),
+                    signal.get("calibrated_probability"),
+                    json.dumps(signal.get("payload", {}), separators=(",", ":")),
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return int(cursor.lastrowid)
+
+    def save_trade_outcome(self, outcome: dict[str, Any]) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT INTO trade_outcomes
+                   (signal_id,paper_trade,entry_price,exit_price,stop_loss,target,opened_at,
+                    closed_at,pnl,r_multiple,outcome_status,costs_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    outcome.get("signal_id"),
+                    1 if outcome.get("paper_trade", True) else 0,
+                    outcome.get("entry_price"),
+                    outcome.get("exit_price"),
+                    outcome.get("stop_loss"),
+                    outcome.get("target"),
+                    outcome.get("opened_at"),
+                    outcome.get("closed_at"),
+                    outcome.get("pnl"),
+                    outcome.get("r_multiple"),
+                    outcome.get("outcome_status"),
+                    json.dumps(outcome.get("costs", {}), separators=(",", ":")),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def save_quote_tick(self, tick: QuoteTick) -> bool:
+        instrument = tick.instrument
+        source_timestamp = int(tick.source_timestamp.timestamp() * 1000)
+        collected_at = int(tick.collected_at.timestamp() * 1000)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO market_ticks
+                   (canonical_symbol,provider_symbol,provider_instrument_id,exchange,
+                    source_timestamp,collected_at,ltp,bid,ask,volume,open_interest,source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    instrument.canonical_symbol,
+                    instrument.provider_symbol,
+                    instrument.provider_instrument_id,
+                    instrument.exchange,
+                    source_timestamp,
+                    collected_at,
+                    tick.ltp,
+                    tick.bid,
+                    tick.ask,
+                    tick.volume,
+                    tick.open_interest,
+                    tick.source,
+                ),
+            )
+            return cursor.rowcount == 1

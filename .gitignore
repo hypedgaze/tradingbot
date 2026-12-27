@@ -1,0 +1,27 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local market data (may contain large or sensitive operational history)
+database/*.db
+database/*.db-*
+
+# IDE settings
+.vscode/
+
+# Node dependencies and build artifacts
+node_modules/
+package-lock.json
+
+# Logs
+*.log

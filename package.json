@@ -1,0 +1,7 @@
+{
+  "name": "fno-intelligence-railway",
+  "private": true,
+  "devDependencies": {
+    "railway": "latest"
+  }
+}

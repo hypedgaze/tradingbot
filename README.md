@@ -1,0 +1,83 @@
+# F&O Intelligence — Read-only live alert service
+
+This application combines Sahi 15-minute index candles and option-chain positioning for NIFTY and BANKNIFTY, stores reports/options snapshots in SQLite, and sends gated directional assessments to approved Telegram users. It is **read-only**: the service does not call broker order endpoints and does not provide entry, stop-loss, or target recommendations. Assessments are heuristic and are not validated trading signals.
+
+## What runs
+
+- A Sahi WebSocket quote subscription receives live index ticks. Tick changes can trigger an assessment immediately when the latest technical/options report is fresh and the data-quality/confluence gates remain satisfied.
+- Every configured poll interval (default 300 seconds), the service fetches completed 15-minute candles and the nearest option expiry for both indices, calculates the existing EMA/RSI/PCR score, saves reports and option snapshots, and queues only a new directional bias transition for delivery.
+- SQLite stores snapshots, reports, Telegram user access states, and per-recipient alert delivery state in `database/market_data.db`.
+- Telegram `/start` registers a private-chat user as `PENDING`. The configured admin is approved automatically. Admin commands: `/pending`, `/users`, `/approve ID`, `/reject ID`, `/revoke ID`. Approved users can use `/market`, `/nifty`, `/banknifty`, `/signals`, and `/status`.
+- Telegram messages are retried individually when delivery fails. Telegram does not provide idempotent `sendMessage`; a process crash after Telegram accepts a message but before SQLite records success can result in a duplicate on restart.
+- The service uses the read-only `marketdata.read` scope. Sahi tokens are not refreshed by the SDK; this service reconnects when an expiry is reported and after a broker request fails.
+
+## Local setup (Windows PowerShell)
+
+1. Create a Telegram bot with BotFather. Start a private conversation with the bot from the administrator account and retrieve the administrator's **numeric user ID**. Add other intended users only after you have their IDs or let them request access via `/start`.
+2. In the Sahi developer/account portal, keep the API credential restricted to **marketdata.read**. Do not enable order permissions for this project.
+3. Copy `.env.example` to `.env` and fill in the Sahi key, secret, TOTP secret, Telegram bot token, and admin user ID. Never paste those values into chat or commit `.env`.
+4. Install dependencies in the project virtual environment with `.\venv\Scripts\python.exe -m pip install -r requirements.txt`.
+5. Start the service from the project root using `.\venv\Scripts\python.exe live_alerts.py`. Keep the computer awake and connected to the internet during the session. `Ctrl+C` stops it.
+6. In Telegram, use `/start` with the bot. The admin should see themselves as approved; new users remain pending until approved. `/status` reports feed state.
+7. Verify operation during NSE market hours with `/status`; make sure reports are being saved and that the Sahi subscription is accepted before relying on any notifications.
+
+Set `POLL_INTERVAL_SECONDS` to adjust REST snapshot frequency (minimum 30 seconds; 300 is the default). `MARKET_TIME_ONLY=true` restricts broker polling to weekdays 09:15–15:30 IST. Live quote ticks remain the trigger between snapshots, but analysis freshness is capped at 40 minutes. There are no market holiday-calendar checks yet.
+
+## Validation
+
+Run offline tests without contacting Sahi or Telegram using `.\venv\Scripts\python.exe -m unittest discover -s tests -v`.
+
+## Important operational limitations
+
+This is a locally run prototype, not a hosted/monitored production service. The market-bias score is heuristic, the OI thresholds are not calibrated, and backtesting/paper trading have not been completed. A live WebSocket tick stream requires Sahi to approve the API key and the `marketdata.read` permission. Bot API delivery requires the recipient to have started the bot and be approved. Network, Sahi outages, rate limits, malformed or stale data, and market holidays can prevent updates. Never make trading decisions from these assessments alone.
+
+## Implementation status
+
+See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the complete implemented-versus-external checklist.
+
+## Railway deployment
+
+The repository includes a Docker image, Railway health endpoint, persistent SQLite volume configuration, and a GitHub Actions workflow that plans/apply Infrastructure as Code changes.
+
+One-time external setup:
+
+1. Create or choose a dedicated GitHub repository for this project. Do not connect it to an unrelated existing repository.
+2. In Railway, create a project and add this repository as the service source. Add a 1 GB volume mounted at `/data` and set `RAILWAY_RUN_UID=0` if the dashboard asks for volume permissions.
+3. Set these Railway service variables; values must remain sealed and are never committed:
+   - `SAHI_API_KEY`
+   - `SAHI_API_SECRET`
+   - `SAHI_TOTP_SECRET`
+   - `TELEGRAM_BOT_TOKEN`
+   - `TELEGRAM_ADMIN_ID`
+   - `POLL_INTERVAL_SECONDS=300`
+   - `MARKET_TIME_ONLY=true`
+   - `LIVE_DB_PATH=/data/market_data.db`
+4. Configure Railway `restartPolicyType=ALWAYS` and the `/health` healthcheck in the service dashboard unless the existing plan tooling owns them. A paid Railway plan is required for an Always restart policy.
+5. Create a Railway project token for the target environment and add it to GitHub as `RAILWAY_TOKEN`.
+6. Push a commit to the repository's production branch. Railway builds and restarts the service automatically when GitHub source autodeploy is enabled.
+
+The GitHub workflow in `.github/workflows/railway-config.yml` posts an Infrastructure as Code plan on pull requests and applies approved configuration after a merge. Deployment does not require running commands locally after setup. The `.railway/railway.ts` file defines the single-worker, one-replica service and `/data` volume. A separate Railway volume backup schedule is also declared as daily.
+
+A current limitation is that Railway cannot run replicas against the same volume. This prototype therefore uses exactly one replica. Use a database-backed architecture before attempting horizontal scaling.
+
+## Provider-independent market data foundation
+
+Market provider SDK objects are now translated into provider-neutral dataclasses under `market/contracts.py`: `Instrument`, `Candle`, `QuoteTick`, `OptionLeg`, `OptionChain`, and `MarketSnapshot`. The adapter boundary is `broker/provider.py`; Sahi-specific conversion lives in `broker/sahi_adapter.py`.
+
+The normalized SQLite tables now include:
+
+- `market_candles` — OHLCV history with source and collection timestamps
+- `market_ticks` — live quote snapshots with source and collection timestamps
+- `option_snapshots` — option-chain OI, volume, LTP, IV, and strike data
+- `market_reports` — point-in-time heuristic assessments
+- `alert_outbox` / `alert_deliveries` — durable notification state
+- `telegram_users` — registration and access approval state
+
+The remaining implementation stages are:
+
+1. Backtesting and event replay over normalized candle/option history
+2. News ingestion and provider-neutral event contracts
+3. Groq structured extraction with JSON schema validation
+4. Feature store and walk-forward machine-learning evaluation
+5. Risk engine, paper trading, and outcome labels
+6. PostgreSQL/Redis migration for production scale
