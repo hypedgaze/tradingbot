@@ -10,6 +10,7 @@ SAHI_API_SECRET = os.getenv("SAHI_API_SECRET")
 SAHI_TOTP_SECRET = os.getenv("SAHI_TOTP_SECRET")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
+TELEGRAM_POLLING_MODE = os.getenv("TELEGRAM_POLLING_MODE", "auto").lower()
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 MARKET_TIME_ONLY = os.getenv("MARKET_TIME_ONLY", "true").lower() == "true"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -36,6 +37,7 @@ MIN_BACKTEST_EXPECTANCY = float(os.getenv("MIN_BACKTEST_EXPECTANCY", "0.10"))
 MIN_PAPER_TRADES = int(os.getenv("MIN_PAPER_TRADES", "30"))
 MIN_PAPER_WIN_RATE = float(os.getenv("MIN_PAPER_WIN_RATE", "0.50"))
 MAX_BRIER_SCORE = float(os.getenv("MAX_BRIER_SCORE", "0.24"))
+STRATEGY_ALERTS_ENABLED = os.getenv("STRATEGY_ALERTS_ENABLED", "false").lower() == "true"
 NSE_HOLIDAY_DATES = tuple(
     item.strip()
     for item in os.getenv("NSE_HOLIDAY_DATES", "").split("|")

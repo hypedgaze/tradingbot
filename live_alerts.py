@@ -37,6 +37,8 @@ from config import (
     NSE_HOLIDAY_DATES,
     DATABASE_URL,
     REDIS_URL,
+    TELEGRAM_POLLING_MODE,
+    STRATEGY_ALERTS_ENABLED,
 )
 from database.live_store import LiveStore
 from database.firebase_adapter import FirebaseMirror
@@ -65,6 +67,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext").setLevel(logging.WARNING)
 logger = logging.getLogger("fno.live")
 
 
@@ -375,7 +381,10 @@ class LiveService:
                     )
                 self.last_tick_bias[index_name] = report["bias"]
                 if (
-                    report["bias"] in {"BULLISH", "BEARISH"}
+                    STRATEGY_ALERTS_ENABLED
+                    and report["bias"] in {"BULLISH", "BEARISH"}
+                    and report["data_fresh"]
+                    and report["oi_available"]
                     and (previous is None or previous.get("bias") != report["bias"])
                 ):
                     alert_key = f"{index_name}:{report['candle_timestamp']}:{report['bias']}"
@@ -473,6 +482,7 @@ async def run() -> None:
             f"Last poll: {status['last_poll']}\n"
             f"Last live tick: {status['last_tick']}\n"
             f"Latest data: {status['last_data']}\n"
+            f"Strategy alerts enabled: {STRATEGY_ALERTS_ENABLED}\n"
             f"Polling interval: {POLL_INTERVAL_SECONDS}s"
         )
 
@@ -481,8 +491,23 @@ async def run() -> None:
     await application.start()
     if application.updater is None:
         raise RuntimeError("Telegram polling updater is unavailable.")
-    await application.updater.start_polling()
-    logger.info("Telegram bot polling started. Market orders are not enabled by this service.")
+
+    should_poll = (
+        TELEGRAM_POLLING_MODE == "true"
+        or (TELEGRAM_POLLING_MODE == "auto" and bool(os.getenv("RAILWAY_ENVIRONMENT")))
+    )
+    if not should_poll:
+        logger.info("Telegram polling disabled. Set TELEGRAM_POLLING_MODE=true to enable this instance.")
+    else:
+        await asyncio.sleep(5)
+        await application.updater.start_polling(
+            poll_interval=10.0,
+            timeout=10,
+            drop_pending_updates=True,
+            bootstrap_retries=-1,
+            allowed_updates=["message", "callback_query"],
+        )
+        logger.info("Telegram bot polling started. Market orders are not enabled by this service.")
 
     async def healthcheck(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

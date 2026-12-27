@@ -6,6 +6,7 @@ from backtesting.engine import BacktestMetrics
 from backtesting.paper_trading import PaperTrader
 from intelligence.strategy_promotion import evaluate_promotion
 from live_alerts import market_is_open
+import live_alerts
 
 
 class StrategyAndPaperTests(unittest.TestCase):
@@ -42,6 +43,9 @@ class StrategyAndPaperTests(unittest.TestCase):
         self.assertIsNotNone(outcome)
         self.assertEqual(outcome.status, "STOP_LOSS")
         self.assertLess(outcome.pnl, 0)
+
+    def test_strategy_alert_flag_is_off_by_default(self):
+        self.assertFalse(live_alerts.STRATEGY_ALERTS_ENABLED)
 
     def test_market_hours_rejects_weekend_and_holiday(self):
         ist = ZoneInfo("Asia/Kolkata")
