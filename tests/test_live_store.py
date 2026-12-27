@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from database.live_store import LiveStore
+from telegram_bot import parse_access_callback
 
 
 class LiveStoreTests(unittest.TestCase):
@@ -36,6 +37,25 @@ class LiveStoreTests(unittest.TestCase):
         remaining = self.store.pending_deliveries()[0]
         self.store.mark_delivery_failed(remaining["delivery_id"], "NetworkError")
         self.assertEqual(self.store.pending_deliveries(), [])
+
+    def test_access_callback_parser_accepts_only_approved_actions(self):
+        self.assertEqual(
+            parse_access_callback("access:APPROVED:1070319339"),
+            ("APPROVED", "1070319339"),
+        )
+        self.assertEqual(
+            parse_access_callback("access:REJECTED:1070319339"),
+            ("REJECTED", "1070319339"),
+        )
+        self.assertIsNone(parse_access_callback("access:PENDING:1070319339"))
+        self.assertIsNone(parse_access_callback("access:APPROVED:not-a-chat-id"))
+
+    def test_access_request_requires_pending_state_before_resolution(self):
+        self.store.register_user("1070319339", "member", "Member")
+        self.assertEqual(self.store.user_status("1070319339"), "PENDING")
+        self.assertTrue(self.store.resolve_pending_access("1070319339", "APPROVED"))
+        self.assertEqual(self.store.user_status("1070319339"), "APPROVED")
+        self.assertFalse(self.store.resolve_pending_access("1070319339", "REJECTED"))
 
     def test_option_snapshots_return_incremental_oi(self):
         chain = [{

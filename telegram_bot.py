@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from database.live_store import LiveStore
 
@@ -33,6 +33,18 @@ def _is_admin(update: Update, admin_id: str) -> bool:
     return bool(update.effective_user and str(update.effective_user.id) == admin_id)
 
 
+def parse_access_callback(data: str | None) -> tuple[str, str] | None:
+    if not data:
+        return None
+    parts = data.split(":", 2)
+    if len(parts) != 3 or parts[0] != "access":
+        return None
+    action, requester_id = parts[1], parts[2]
+    if action not in {"APPROVED", "REJECTED"} or not requester_id.isdigit():
+        return None
+    return action, requester_id
+
+
 def build_application(
     token: str,
     store: LiveStore,
@@ -57,9 +69,21 @@ def build_application(
             return
         await message.reply_text("Access request recorded as PENDING. The administrator will review it.")
         try:
+            keyboard = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("Approve", callback_data=f"access:APPROVED:{user.id}"),
+                    InlineKeyboardButton("Reject", callback_data=f"access:REJECTED:{user.id}"),
+                ]
+            ])
             await context.bot.send_message(
                 chat_id=admin_id,
-                text=f"New Telegram access request: user ID {user.id}, username @{user.username or 'none'}.",
+                text=(
+                    "New Telegram access request\n"
+                    f"User ID: {user.id}\n"
+                    f"Username: @{user.username or 'none'}\n"
+                    f"Name: {user.full_name or 'Unknown'}"
+                ),
+                reply_markup=keyboard,
             )
         except Exception as error:
             logger.warning("Could not notify admin (%s).", type(error).__name__)
@@ -165,6 +189,59 @@ def build_application(
     async def revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await set_access(update, context, "REJECTED")
 
+    async def access_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not query:
+            return
+
+        if not update.effective_user or str(update.effective_user.id) != admin_id:
+            await query.answer("Administrator only.", show_alert=True)
+            return
+
+        parsed = parse_access_callback(query.data)
+        if parsed is None:
+            await query.answer("Invalid access request action.", show_alert=True)
+            await query.edit_message_text("Invalid access request action.")
+            return
+
+        action, requester_id = parsed
+
+        current_status = store.user_status(requester_id)
+        if current_status not in {"PENDING", "APPROVED", "REJECTED"}:
+            await query.edit_message_text("This Telegram user is not registered.")
+            return
+        if current_status != "PENDING":
+            await query.edit_message_text(
+                f"This request has already been resolved: {current_status}."
+            )
+            return
+
+        changed = store.resolve_pending_access(requester_id, action)
+        if not changed:
+            resolved_status = store.user_status(requester_id)
+            await query.edit_message_text(
+                f"This request is no longer pending: {resolved_status or 'user not found'}.",
+                reply_markup=None,
+            )
+            return
+
+        result_text = "approved" if action == "APPROVED" else "rejected"
+        await query.edit_message_text(
+            f"Access request resolved: {result_text}\nUser ID: {requester_id}",
+            reply_markup=None,
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=requester_id,
+                text=(
+                    "Your access request was approved. Use /market, /nifty, /banknifty, /signals and /status."
+                    if action == "APPROVED"
+                    else "Your access request was rejected. Contact the administrator for assistance."
+                ),
+            )
+        except Exception as error:
+            logger.warning("Could not notify access requester %s (%s).", requester_id, type(error).__name__)
+
     handlers = (
         ("start", start), ("market", market), ("nifty", nifty),
         ("banknifty", banknifty), ("signals", signals), ("status", status),
@@ -173,6 +250,7 @@ def build_application(
     )
     for command, handler in handlers:
         application.add_handler(CommandHandler(command, handler))
+    application.add_handler(CallbackQueryHandler(access_callback, pattern=r"^access:"))
     return application
 
 

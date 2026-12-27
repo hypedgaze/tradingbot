@@ -491,6 +491,17 @@ class LiveStore:
                 ).fetchall()
         return [dict(row) for row in rows]
 
+    def resolve_pending_access(self, chat_id: str, status: str) -> bool:
+        if status not in {"APPROVED", "REJECTED"}:
+            raise ValueError("Resolution status must be APPROVED or REJECTED")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE telegram_users SET status=?, updated_at=?
+                   WHERE chat_id=? AND status='PENDING'""",
+                (status, int(time.time()), chat_id),
+            )
+            return cursor.rowcount == 1
+
     def set_user_status(self, chat_id: str, status: str) -> bool:
         if status not in {"APPROVED", "REJECTED", "PENDING"}:
             raise ValueError("Unsupported user status")
