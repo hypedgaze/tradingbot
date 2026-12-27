@@ -27,6 +27,17 @@ Set `POLL_INTERVAL_SECONDS` to adjust REST snapshot frequency (minimum 30 second
 
 Run offline tests without contacting Sahi or Telegram using `.\venv\Scripts\python.exe -m unittest discover -s tests -v`.
 
+## Automated intelligence features
+
+- The live loop starts polling at NSE 09:15 IST on weekdays and sends one emoji-formatted market-open reminder per trading date.
+- Groq structured extraction runs against configured RSS/Atom feeds and persists deduplicated news events.
+- Firebase and PostgreSQL can receive best-effort mirrors while SQLite remains the authoritative store.
+- Redis can deduplicate news and alert processing when configured.
+- Live reports, ticks and option chains are persisted with source and collection timestamps.
+- BULLISH, BEARISH and NO-TRADE assessments use market freshness, multi-factor confluence and independent risk gates.
+- Strategy promotion requires configurable backtest, paper-trading and calibration thresholds before a strategy is promoted.
+- Paper-trade stop/target outcomes include brokerage and slippage assumptions, but live order placement remains disabled.
+
 ## Important operational limitations
 
 This is a locally run prototype, not a hosted/monitored production service. The market-bias score is heuristic, the OI thresholds are not calibrated, and backtesting/paper trading have not been completed. A live WebSocket tick stream requires Sahi to approve the API key and the `marketdata.read` permission. Bot API delivery requires the recipient to have started the bot and be approved. Network, Sahi outages, rate limits, malformed or stale data, and market holidays can prevent updates. Never make trading decisions from these assessments alone.

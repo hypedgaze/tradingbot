@@ -162,6 +162,32 @@ class LiveStore:
                     UNIQUE(canonical_symbol, timeframe, source_timestamp, setup)
                 );
 
+                CREATE TABLE IF NOT EXISTS paper_positions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    target_1 REAL NOT NULL,
+                    target_2 REAL NOT NULL,
+                    quantity INTEGER NOT NULL,
+                    opened_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    signal_id INTEGER REFERENCES market_signals(id),
+                    UNIQUE(canonical_symbol, opened_at)
+                );
+
+                CREATE TABLE IF NOT EXISTS option_chain_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_symbol TEXT NOT NULL,
+                    expiry TEXT NOT NULL,
+                    source_timestamp INTEGER NOT NULL,
+                    collected_at INTEGER NOT NULL,
+                    underlying_ltp REAL NOT NULL,
+                    chain_json TEXT NOT NULL,
+                    UNIQUE(canonical_symbol, expiry, source_timestamp)
+                );
+
                 CREATE TABLE IF NOT EXISTS trade_outcomes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     signal_id INTEGER REFERENCES market_signals(id),
@@ -600,6 +626,74 @@ class LiveStore:
             if cursor.rowcount != 1:
                 return None
             return int(cursor.lastrowid)
+
+    def save_option_chain(self, chain: Any) -> bool:
+        with self._connect() as connection:
+            rows = []
+            for row in chain.rows:
+                legs = {}
+                if row.call:
+                    legs["CE"] = row.call.__dict__
+                if row.put:
+                    legs["PE"] = row.put.__dict__
+                rows.append({"strike": row.strike, "legs": legs})
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO option_chain_snapshots
+                   (canonical_symbol,expiry,source_timestamp,collected_at,underlying_ltp,chain_json)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    chain.underlying.canonical_symbol,
+                    chain.expiry,
+                    int(chain.source_timestamp.timestamp() * 1000),
+                    int(chain.collected_at.timestamp() * 1000),
+                    chain.underlying_ltp,
+                    json.dumps({"rows": rows}, separators=(",", ":")),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def open_paper_position(self, position: dict[str, Any]) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO paper_positions
+                   (canonical_symbol,direction,entry_price,stop_loss,target_1,target_2,
+                    quantity,opened_at,status,signal_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    position["canonical_symbol"],
+                    position["direction"],
+                    float(position["entry_price"]),
+                    float(position["stop_loss"]),
+                    float(position["target_1"]),
+                    float(position["target_2"]),
+                    int(position["quantity"]),
+                    int(position["opened_at"]),
+                    "OPEN",
+                    position.get("signal_id"),
+                ),
+            )
+            return int(cursor.lastrowid) if cursor.rowcount == 1 else 0
+
+    def open_paper_positions(self, canonical_symbol: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if canonical_symbol:
+                rows = connection.execute(
+                    "SELECT * FROM paper_positions WHERE status='OPEN' AND canonical_symbol=?",
+                    (canonical_symbol,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM paper_positions WHERE status='OPEN'"
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def close_paper_position(self, position_id: int, status: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE paper_positions SET status=? WHERE id=? AND status='OPEN'",
+                (status, position_id),
+            )
+            return cursor.rowcount == 1
 
     def save_trade_outcome(self, outcome: dict[str, Any]) -> int:
         with self._connect() as connection:

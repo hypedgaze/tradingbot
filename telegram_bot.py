@@ -14,8 +14,9 @@ logger = logging.getLogger(__name__)
 
 
 def _render_report(report: dict) -> str:
+    emoji = "📈 🟢" if report["bias"] == "BULLISH" else "📉 🔴" if report["bias"] == "BEARISH" else "⚖️ 🟡"
     text = (
-        f"{report['index_name']} — {report['bias']}\n"
+        f"{emoji} {report['index_name']} — {report['bias']}\n"
         f"15-minute analysis · informational only\n"
         f"Underlying: ₹{report['price']:.2f}\n"
         f"EMA 9 / 21: ₹{report['ema9']:.2f} / ₹{report['ema21']:.2f}\n"
@@ -75,8 +76,8 @@ def build_application(
         try:
             keyboard = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("Approve", callback_data=f"access:APPROVED:{user.id}"),
-                    InlineKeyboardButton("Reject", callback_data=f"access:REJECTED:{user.id}"),
+                    InlineKeyboardButton("✅ Approve", callback_data=f"access:APPROVED:{user.id}"),
+                    InlineKeyboardButton("❌ Reject", callback_data=f"access:REJECTED:{user.id}"),
                 ]
             ])
             await context.bot.send_message(
@@ -230,8 +231,9 @@ def build_application(
             return
 
         result_text = "approved" if action == "APPROVED" else "rejected"
+        outcome_emoji = "✅" if action == "APPROVED" else "❌"
         await query.edit_message_text(
-            f"Access request resolved: {result_text}\nUser ID: {requester_id}",
+            f"{outcome_emoji} Access request resolved: {result_text}\nUser ID: {requester_id}",
             reply_markup=None,
         )
         try:

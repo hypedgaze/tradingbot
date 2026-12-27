@@ -14,6 +14,33 @@ POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 MARKET_TIME_ONLY = os.getenv("MARKET_TIME_ONLY", "true").lower() == "true"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+NEWS_RSS_FEEDS = tuple(
+    item.strip()
+    for item in os.getenv("NEWS_RSS_FEEDS", "").split("|")
+    if item.strip()
+)
+NEWS_POLL_INTERVAL_SECONDS = int(os.getenv("NEWS_POLL_INTERVAL_SECONDS", "300"))
+
+FIREBASE_ENABLED = os.getenv("FIREBASE_ENABLED", "false").lower() == "true"
+FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID")
+FIREBASE_CREDENTIALS_JSON = os.getenv("FIREBASE_CREDENTIALS_JSON")
+FIREBASE_CREDENTIALS_PATH = os.getenv("FIREBASE_CREDENTIALS_PATH")
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+REDIS_URL = os.getenv("REDIS_URL")
+
+MIN_BACKTEST_TRADES = int(os.getenv("MIN_BACKTEST_TRADES", "100"))
+MIN_BACKTEST_WIN_RATE = float(os.getenv("MIN_BACKTEST_WIN_RATE", "0.52"))
+MIN_BACKTEST_PROFIT_FACTOR = float(os.getenv("MIN_BACKTEST_PROFIT_FACTOR", "1.25"))
+MIN_BACKTEST_EXPECTANCY = float(os.getenv("MIN_BACKTEST_EXPECTANCY", "0.10"))
+MIN_PAPER_TRADES = int(os.getenv("MIN_PAPER_TRADES", "30"))
+MIN_PAPER_WIN_RATE = float(os.getenv("MIN_PAPER_WIN_RATE", "0.50"))
+MAX_BRIER_SCORE = float(os.getenv("MAX_BRIER_SCORE", "0.24"))
+NSE_HOLIDAY_DATES = tuple(
+    item.strip()
+    for item in os.getenv("NSE_HOLIDAY_DATES", "").split("|")
+    if item.strip()
+)
 DATABASE_PATH = Path(
 	os.getenv("LIVE_DB_PATH")
 	or (

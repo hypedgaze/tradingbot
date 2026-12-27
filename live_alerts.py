@@ -26,8 +26,25 @@ from config import (
     TELEGRAM_ADMIN_ID,
     TELEGRAM_BOT_TOKEN,
     DATABASE_PATH,
+    GROQ_API_KEY,
+    GROQ_MODEL,
+    NEWS_RSS_FEEDS,
+    NEWS_POLL_INTERVAL_SECONDS,
+    FIREBASE_ENABLED,
+    FIREBASE_PROJECT_ID,
+    FIREBASE_CREDENTIALS_JSON,
+    FIREBASE_CREDENTIALS_PATH,
+    NSE_HOLIDAY_DATES,
+    DATABASE_URL,
+    REDIS_URL,
 )
 from database.live_store import LiveStore
+from database.firebase_adapter import FirebaseMirror
+from database.postgres_adapter import PostgresMirror
+from cache.redis_adapter import RedisAdapter
+from intelligence.groq_news import GroqNewsExtractor
+from intelligence.news_ingestion import article_hash, fetch_rss_feed
+from market.contracts import QuoteTick, utcnow
 from intelligence.market_engine import (
     INDICES,
     LOOKBACK_DAYS,
@@ -52,10 +69,12 @@ logger = logging.getLogger("fno.live")
 
 
 class LiveService:
-    def __init__(self, store: LiveStore, status: dict[str, str], tick_callback=None):
+    def __init__(self, store: LiveStore, status: dict[str, str], tick_callback=None, firebase=None, postgres=None):
         self.store = store
         self.status = status
         self.tick_callback = tick_callback
+        self.firebase = firebase
+        self.postgres = postgres
         self.api = None
         self.provider = None
         self.feed = None
@@ -153,6 +172,28 @@ class LiveService:
         if baseline is None or tick_price is None or not baseline.get("data_fresh"):
             return
         tick_price = float(tick_price) / 100
+        instrument = None
+        if self.provider is not None:
+            instrument = next(
+                (
+                    item for item in self.provider.get_instruments()
+                    if item.provider_instrument_id == str(meta.get("instrument_id"))
+                ),
+                None,
+            )
+        if instrument is not None:
+            now = utcnow()
+            self.store.save_quote_tick(QuoteTick(
+                instrument=instrument,
+                source_timestamp=now,
+                collected_at=now,
+                ltp=tick_price,
+                bid=float(data["bid_price"])/100 if data.get("bid_price") is not None else None,
+                ask=float(data["ask_price"])/100 if data.get("ask_price") is not None else None,
+                volume=int(data["volume"] or 0) if data.get("volume") is not None else None,
+                open_interest=int(data["open_interest"] or 0) if data.get("open_interest") is not None else None,
+                source="sahi_websocket",
+            ))
         ema21 = baseline.get("ema21")
         if ema21 is None:
             return
@@ -265,6 +306,7 @@ class LiveService:
         chain = self.provider.get_option_chain(instrument, expiry) if expiry else None
         oi = None
         if chain:
+            self.store.save_option_chain(chain)
             derivatives = analyze_derivatives(chain)
             oi = {
                 "expiry": derivatives.expiry,
@@ -319,6 +361,18 @@ class LiveService:
                 inserted = self.store.save_report(report)
                 if not inserted:
                     continue
+                if self.firebase:
+                    self.firebase.write(
+                        "market_reports",
+                        f"{index_name}:{report['candle_timestamp']}",
+                        report,
+                    )
+                if self.postgres:
+                    self.postgres.write_json(
+                        "market_reports",
+                        f"{index_name}:{report['candle_timestamp']}",
+                        report,
+                    )
                 self.last_tick_bias[index_name] = report["bias"]
                 if (
                     report["bias"] in {"BULLISH", "BEARISH"}
@@ -344,6 +398,7 @@ class LiveService:
 
     @staticmethod
     def format_alert(report: dict) -> str:
+        emoji = "📈 🟢" if report["bias"] == "BULLISH" else "📉 🔴" if report["bias"] == "BEARISH" else "⚖️ 🟡"
         pcr_line = f"PCR: {report['pcr']:.3f}" if report["pcr"] is not None else "PCR: unavailable"
         oi_line = (
             f"Call/Put OI walls: {report['call_wall']:.0f} / {report['put_wall']:.0f}"
@@ -351,7 +406,7 @@ class LiveService:
             else "OI walls: unavailable"
         )
         return (
-            f"F&O INTELLIGENCE — {report['index_name']} {report['bias']}\n"
+            f"F&O INTELLIGENCE {emoji} — {report['index_name']} {report['bias']}\n"
             f"15-minute assessment · {report['candle_time_ist']} IST"
             f" · {report.get('trigger', 'completed candle')}\n"
             f"Underlying: ₹{report['price']:.2f}\n"
@@ -366,6 +421,8 @@ class LiveService:
 def market_is_open(now: datetime | None = None) -> bool:
     now = (now or datetime.now(IST)).astimezone(IST)
     if now.weekday() >= 5:
+        return False
+    if now.strftime("%Y-%m-%d") in NSE_HOLIDAY_DATES:
         return False
     market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
     market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
@@ -385,6 +442,14 @@ async def run() -> None:
         raise RuntimeError(f"POLL_INTERVAL_SECONDS must be at least {MIN_POLL_SECONDS}.")
 
     store = LiveStore(DB_PATH)
+    firebase = FirebaseMirror(
+        enabled=FIREBASE_ENABLED,
+        project_id=FIREBASE_PROJECT_ID,
+        credentials_json=FIREBASE_CREDENTIALS_JSON,
+        credentials_path=FIREBASE_CREDENTIALS_PATH,
+    )
+    postgres = PostgresMirror(DATABASE_URL)
+    redis = RedisAdapter(REDIS_URL)
     store.register_user(str(TELEGRAM_ADMIN_ID), None, "Administrator", approved=True)
     status = {"feed": "starting", "last_poll": "never", "last_data": "unknown", "last_tick": "never"}
     loop = asyncio.get_running_loop()
@@ -400,7 +465,7 @@ async def run() -> None:
             tick_queue.put_nowait((data, meta))
         loop.call_soon_threadsafe(enqueue)
 
-    service = LiveService(store, status, on_tick)
+    service = LiveService(store, status, on_tick, firebase, postgres)
 
     def status_text() -> str:
         return (
@@ -459,8 +524,20 @@ async def run() -> None:
     logger.info("Health endpoint listening on port %d.", port)
 
     async def market_loop() -> None:
+        session_open_alert_date = None
         while True:
             if not MARKET_TIME_ONLY or market_is_open():
+                today = datetime.now(IST).strftime("%Y-%m-%d")
+                if session_open_alert_date != today:
+                    session_open_alert_date = today
+                    store.create_alert(
+                        f"MARKET_OPEN:{today}",
+                        "MARKET",
+                        "🔔 MARKET OPEN — Indian cash market session is open.\n"
+                        "The bot is monitoring NIFTY 50 and BANK NIFTY live. "
+                        "Only validated, risk-gated setup alerts will be sent.",
+                    )
+                    await deliver_pending_alerts(application, store)
                 await asyncio.to_thread(service.poll)
                 await deliver_pending_alerts(application, store)
             else:
@@ -468,6 +545,47 @@ async def run() -> None:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     poll_task = asyncio.create_task(market_loop())
+
+    async def news_loop() -> None:
+        extractor = GroqNewsExtractor(GROQ_API_KEY, GROQ_MODEL)
+        while True:
+            if NEWS_RSS_FEEDS:
+                for feed_entry in NEWS_RSS_FEEDS:
+                    try:
+                        if "::" in feed_entry:
+                            source, feed_url = feed_entry.split("::", 1)
+                        else:
+                            source, feed_url = "Financial news", feed_entry
+                        articles = await asyncio.to_thread(fetch_rss_feed, feed_url, source)
+                        for article in articles:
+                            event_hash = article_hash(article)
+                            if not redis.claim_once("news_event", event_hash):
+                                continue
+                            event = extractor.extract(article)
+                            if event is None:
+                                continue
+                            payload = {
+                                "event_timestamp_ms": int(event.event_timestamp.timestamp() * 1000),
+                                "collected_at_ms": int(article.collected_at.timestamp() * 1000),
+                                "source": event.source,
+                                "source_url": event.source_url,
+                                "affected_assets": list(event.affected_assets),
+                                "sentiment": event.sentiment,
+                                "impact_level": event.impact_level,
+                                "summary": event.summary,
+                                "confidence": event.confidence,
+                                "event_type": event.event_type,
+                                "raw": event.evidence,
+                            }
+                            if store.save_news_event(event_hash, payload):
+                                if firebase:
+                                    firebase.write("news_events", event_hash, payload)
+                                postgres.write_json("news_events", event_hash, payload)
+                    except Exception as error:
+                        logger.warning("News feed failed (%s).", type(error).__name__)
+            await asyncio.sleep(max(60, NEWS_POLL_INTERVAL_SECONDS))
+
+    news_task = asyncio.create_task(news_loop())
 
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
@@ -486,7 +604,8 @@ async def run() -> None:
         raise
     finally:
         poll_task.cancel()
-        await asyncio.gather(poll_task, return_exceptions=True)
+        news_task.cancel()
+        await asyncio.gather(poll_task, news_task, return_exceptions=True)
         service._stop_feed()
         health_server.close()
         await health_server.wait_closed()

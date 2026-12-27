@@ -28,7 +28,7 @@
 - Futures basis and instrument-specific futures data.
 - Market-depth and selected option-tick persistence through the live loop.
 - Full intraday cash-equity and stock-fundamental modules.
-- PostgreSQL/Redis migration implementation.
+- PostgreSQL/Redis best-effort mirror adapters are implemented; horizontal SQLite replacement remains optional.
 - Live licensed news-provider integrations beyond generic RSS/Atom.
 - Holiday calendar and exchange-session data.
 - Broker live-order support (intentionally excluded).
