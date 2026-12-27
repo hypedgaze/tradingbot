@@ -44,6 +44,11 @@ class MarketContractTests(unittest.TestCase):
             instrument_type="INDEX",
         )
 
+    def test_exact_index_names_are_not_confused_with_nifty_etfs(self):
+        provider = SahiProvider(MockSahiApi())
+        instruments = provider.get_instruments()
+        self.assertEqual(instruments[0].canonical_symbol, "NIFTY")
+
     def test_sahi_quote_is_normalized_to_rupees(self):
         provider = SahiProvider(MockSahiApi())
         tick = provider.get_quote(self.instrument)

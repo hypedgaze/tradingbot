@@ -315,7 +315,11 @@ def calculate_market_score(technical, oi):
             reasons.append("PCR relatively balanced")
 
         if (
-            oi["put_wall"]["strike"] <= price
+            oi.get("put_wall")
+            and oi.get("call_wall")
+            and oi["put_wall"].get("strike") is not None
+            and oi["call_wall"].get("strike") is not None
+            and oi["put_wall"]["strike"] <= price
             and oi["call_wall"]["strike"] >= price
         ):
             reasons.append(

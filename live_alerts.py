@@ -379,6 +379,8 @@ async def run() -> None:
         raise RuntimeError("Set TELEGRAM_ADMIN_ID in the local .env before starting the service.")
     if not str(TELEGRAM_ADMIN_ID).isdigit():
         raise RuntimeError("TELEGRAM_ADMIN_ID must be the administrator's numeric Telegram user ID.")
+    if str(TELEGRAM_ADMIN_ID) == str(os.getenv("TELEGRAM_CHAT_ID", "")):
+        logger.info("Administrator ID equals the legacy TELEGRAM_CHAT_ID value; using it explicitly.")
     if POLL_INTERVAL_SECONDS < MIN_POLL_SECONDS:
         raise RuntimeError(f"POLL_INTERVAL_SECONDS must be at least {MIN_POLL_SECONDS}.")
 

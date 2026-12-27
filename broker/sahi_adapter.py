@@ -21,12 +21,12 @@ def _epoch_ms_to_utc(value: int) -> datetime:
 
 
 def _canonical_symbol(company_name: str) -> str:
-    name = (company_name or "").upper()
-    if "NIFTY" in name and "BANK" in name:
+    name = " ".join((company_name or "").strip().upper().split())
+    if name in {"NIFTY BANK", "NIFTY BANK INDEX", "BANK NIFTY"}:
         return "BANKNIFTY"
-    if "NIFTY" in name:
+    if name in {"NIFTY 50", "NIFTY50", "NIFTY"}:
         return "NIFTY"
-    return company_name.strip().upper().replace(" ", "_")
+    return name.replace(" ", "_")
 
 
 class SahiProvider:
