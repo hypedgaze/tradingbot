@@ -60,12 +60,16 @@ def build_application(
         if chat.type != "private":
             await message.reply_text("Please message this bot privately to request access.")
             return
+        previous_status = store.user_status(str(chat.id))
         status = store.register_user(
             str(chat.id), user.username, user.first_name,
             approved=str(user.id) == admin_id,
         )
         if status == "APPROVED":
             await message.reply_text("Access approved. Use /market for the latest analysis.")
+            return
+        if previous_status == "PENDING":
+            await message.reply_text("Your access request is already PENDING. Please wait for the administrator.")
             return
         await message.reply_text("Access request recorded as PENDING. The administrator will review it.")
         try:

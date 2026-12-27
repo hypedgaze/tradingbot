@@ -50,6 +50,23 @@ class LiveStoreTests(unittest.TestCase):
         self.assertIsNone(parse_access_callback("access:PENDING:1070319339"))
         self.assertIsNone(parse_access_callback("access:APPROVED:not-a-chat-id"))
 
+    def test_first_start_and_repeated_pending_state_are_distinct(self):
+        self.assertIsNone(self.store.user_status("1070319339"))
+        self.assertEqual(
+            self.store.register_user("1070319339", "member", "Member"),
+            "PENDING",
+        )
+        self.assertEqual(self.store.user_status("1070319339"), "PENDING")
+        self.assertEqual(
+            self.store.register_user("1070319339", "member", "Member"),
+            "PENDING",
+        )
+        self.assertTrue(self.store.resolve_pending_access("1070319339", "REJECTED"))
+        self.assertEqual(
+            self.store.register_user("1070319339", "member", "Member"),
+            "PENDING",
+        )
+
     def test_access_request_requires_pending_state_before_resolution(self):
         self.store.register_user("1070319339", "member", "Member")
         self.assertEqual(self.store.user_status("1070319339"), "PENDING")
