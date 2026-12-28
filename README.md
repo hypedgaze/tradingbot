@@ -25,7 +25,50 @@ Set `POLL_INTERVAL_SECONDS` to adjust REST snapshot frequency (minimum 30 second
 
 ## Validation
 
-Run offline tests without contacting Sahi or Telegram using `.\venv\Scripts\python.exe -m unittest discover -s tests -v`.
+Run offline tests without contacting Sahi, Groq or Telegram using `.\venv\Scripts\python.exe -m unittest discover -s tests -v`.
+
+Run dependency checks:
+
+```powershell
+.\venv\Scripts\python.exe -m pip check
+```
+
+Run the real Groq connectivity test only after setting `GROQ_API_KEY` locally:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_groq_firebase.GroqFirebaseTests.test_real_groq_structured_connectivity -v
+```
+
+Run the service locally:
+
+```powershell
+.\venv\Scripts\python.exe live_alerts.py
+```
+
+## Groq and Firebase architecture
+
+Groq is a dedicated language-intelligence service in [intelligence/groq_client.py](intelligence/groq_client.py) and [intelligence/groq_news.py](intelligence/groq_news.py). It supports Pydantic-validated news extraction, market summaries and signal explanations. Its numerical inputs come only from verified Sahi, detector, derivatives and risk results. The client has retry, timeout, per-minute rate limiting, token usage recording and estimated-cost support. It returns no operational signal by itself.
+
+Firebase is an optional application-level mirror. SQLite remains authoritative for quantitative and historical data. Firebase mirrors Telegram user registration, access requests, alert history and application reports through [database/firebase_adapter.py](database/firebase_adapter.py). Existing SQLite records are not migrated or deleted.
+
+Configuration:
+
+```dotenv
+GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_TIMEOUT_SECONDS=30
+GROQ_MAX_RETRIES=3
+GROQ_REQUESTS_PER_MINUTE=30
+GROQ_INPUT_COST_PER_MILLION=0
+GROQ_OUTPUT_COST_PER_MILLION=0
+NEWS_RSS_FEEDS=
+NEWS_POLL_INTERVAL_SECONDS=300
+
+FIREBASE_ENABLED=false
+FIREBASE_PROJECT_ID=
+FIREBASE_CREDENTIALS_JSON=
+FIREBASE_CREDENTIALS_PATH=
+```
 
 ## Automated intelligence features
 

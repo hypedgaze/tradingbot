@@ -12,6 +12,8 @@
 - Independent risk plan validation, ATR stop/target assumptions, spread gating and quantity sizing.
 - Paper-trade lifecycle and stop/target outcome accounting with slippage and brokerage assumptions.
 - Event-driven backtest engine with conservative intrabar stop-first handling and win rate, profit factor, expectancy, average R and drawdown metrics.
+- Centralized Groq client with Pydantic schemas, retries, timeout, rate limiting and usage/cost recording; live connectivity awaits configured credentials.
+- Optional Firebase Firestore mirror for Telegram users, access requests and alert history; SQLite remains authoritative.
 - Groq news extraction into a structured, validated event contract.
 - RSS/Atom official and financial-news ingestion with duplicate hashes.
 - Logistic-regression baseline with chronological train/test split, accuracy and Brier score.

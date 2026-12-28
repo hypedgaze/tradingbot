@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import os
-import urllib.request
 from datetime import timezone
 
+from intelligence.groq_client import GroqClient, GroqNewsExtraction
 from intelligence.news_contracts import NewsArticle, NewsEvent
 
 
@@ -28,78 +26,41 @@ Use 0.0 to 1.0 for confidence. Classify the text only; do not infer guaranteed m
 
 
 class GroqNewsExtractor:
-    def __init__(self, api_key: str | None = None, model: str | None = None):
-        self.api_key = api_key or os.getenv("GROQ_API_KEY")
-        self.model = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    def __init__(self, api_key: str | None = None, model: str | None = None, client: GroqClient | None = None):
+        self.client = client or GroqClient(api_key=api_key, model=model)
 
     def extract(self, article: NewsArticle) -> NewsEvent | None:
-        if not self.api_key:
-            return None
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({
-                    "title": article.title,
-                    "summary": article.summary,
-                    "source": article.source,
-                    "published_at": article.published_at.isoformat(),
-                })},
-            ],
-        }
-        request = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
+        parsed = self.client.complete_structured(
+            SYSTEM_PROMPT,
+            {
+                "title": article.title,
+                "summary": article.summary,
+                "source": article.source,
+                "published_at": article.published_at.isoformat(),
             },
-            method="POST",
+            GroqNewsExtraction,
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = json.loads(response.read())
-        content = result["choices"][0]["message"]["content"]
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
+        if not isinstance(parsed, GroqNewsExtraction):
             return None
 
         allowed_event_types = {"monetary_policy", "economic_release", "corporate_disclosure", "geopolitical", "sector_event", "central_bank", "earnings", "other"}
-        allowed_sentiment = {"BULLISH", "BEARISH", "MIXED", "NEUTRAL"}
-        allowed_impact = {"LOW", "MEDIUM", "HIGH"}
-        event_type = str(parsed.get("event_type", "other")).lower()
-        sentiment = str(parsed.get("sentiment", "NEUTRAL")).upper()
-        impact_level = str(parsed.get("impact_level", "LOW")).upper()
+        event_type = parsed.event_type.strip().lower()
         if event_type not in allowed_event_types:
             event_type = "other"
-        if sentiment not in allowed_sentiment:
-            sentiment = "NEUTRAL"
-        if impact_level not in allowed_impact:
-            impact_level = "LOW"
-        try:
-            confidence = min(1.0, max(0.0, float(parsed.get("confidence", 0))))
-        except (TypeError, ValueError):
-            confidence = 0.0
-        assets = tuple(
-            str(asset).strip().upper()
-            for asset in parsed.get("affected_assets", [])
-            if str(asset).strip()
-        )
+
         return NewsEvent(
             event_type=event_type,
             source=article.source,
             source_url=article.url,
-            affected_assets=assets or ("INDIA",),
-            sentiment=sentiment,
-            impact_level=impact_level,
+            affected_assets=tuple(parsed.affected_assets or ["INDIA"]),
+            sentiment=parsed.sentiment,
+            impact_level=parsed.impact_level,
             event_timestamp=article.published_at.astimezone(timezone.utc),
-            summary=str(parsed.get("summary") or article.title).strip(),
-            confidence=confidence,
+            summary=parsed.summary or article.title,
+            confidence=parsed.confidence,
             evidence={
-                "is_new": bool(parsed.get("is_new", True)),
-                "market_already_expected": bool(parsed.get("market_already_expected", False)),
-                "reasoning": str(parsed.get("reasoning", "")),
+                "is_new": parsed.is_new,
+                "market_already_expected": parsed.market_already_expected,
+                "reasoning": parsed.reasoning,
             },
         )

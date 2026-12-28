@@ -15,6 +15,11 @@ POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 MARKET_TIME_ONLY = os.getenv("MARKET_TIME_ONLY", "true").lower() == "true"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_TIMEOUT_SECONDS = float(os.getenv("GROQ_TIMEOUT_SECONDS", "30"))
+GROQ_MAX_RETRIES = int(os.getenv("GROQ_MAX_RETRIES", "3"))
+GROQ_REQUESTS_PER_MINUTE = int(os.getenv("GROQ_REQUESTS_PER_MINUTE", "30"))
+GROQ_INPUT_COST_PER_MILLION = float(os.getenv("GROQ_INPUT_COST_PER_MILLION", "0"))
+GROQ_OUTPUT_COST_PER_MILLION = float(os.getenv("GROQ_OUTPUT_COST_PER_MILLION", "0"))
 NEWS_RSS_FEEDS = tuple(
     item.strip()
     for item in os.getenv("NEWS_RSS_FEEDS", "").split("|")

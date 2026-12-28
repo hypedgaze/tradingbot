@@ -37,6 +37,11 @@ from config import (
     NSE_HOLIDAY_DATES,
     DATABASE_URL,
     REDIS_URL,
+    GROQ_TIMEOUT_SECONDS,
+    GROQ_MAX_RETRIES,
+    GROQ_REQUESTS_PER_MINUTE,
+    GROQ_INPUT_COST_PER_MILLION,
+    GROQ_OUTPUT_COST_PER_MILLION,
     TELEGRAM_POLLING_MODE,
     STRATEGY_ALERTS_ENABLED,
 )
@@ -44,6 +49,7 @@ from database.live_store import LiveStore
 from database.firebase_adapter import FirebaseMirror
 from database.postgres_adapter import PostgresMirror
 from cache.redis_adapter import RedisAdapter
+from intelligence.groq_client import GroqClient
 from intelligence.groq_news import GroqNewsExtractor
 from intelligence.news_ingestion import article_hash, fetch_rss_feed
 from market.contracts import QuoteTick, utcnow
@@ -75,12 +81,13 @@ logger = logging.getLogger("fno.live")
 
 
 class LiveService:
-    def __init__(self, store: LiveStore, status: dict[str, str], tick_callback=None, firebase=None, postgres=None):
+    def __init__(self, store: LiveStore, status: dict[str, str], tick_callback=None, firebase=None, postgres=None, groq_client=None):
         self.store = store
         self.status = status
         self.tick_callback = tick_callback
         self.firebase = firebase
         self.postgres = postgres
+        self.groq_client = groq_client
         self.api = None
         self.provider = None
         self.feed = None
@@ -215,6 +222,21 @@ class LiveService:
             return
         live_report["trigger"] = "live quote tick"
         live_report["captured_at"] = datetime.now(IST).isoformat(timespec="seconds")
+        if self.groq_client:
+            explanation = self.groq_client.explain_signal({
+                "instrument": index_name,
+                "direction": live_report["bias"],
+                "price": live_report["price"],
+                "ema9": live_report["ema9"],
+                "ema21": live_report["ema21"],
+                "rsi": live_report["rsi"],
+                "score": live_report["score"],
+                "pcr": live_report["pcr"],
+                "data_fresh": live_report["data_fresh"],
+                "oi_available": live_report["oi_available"],
+            })
+            if explanation:
+                live_report["groq_explanation"] = explanation
         key = f"{index_name}:{baseline['candle_timestamp']}:{live_report['bias']}"
         alert_id = self.store.create_alert(key, index_name, self.format_alert(live_report))
         if alert_id is not None:
@@ -349,6 +371,7 @@ class LiveService:
             "oi_available": oi is not None,
         }
         report["bias"] = qualifying_bias(report)
+        report["news_events"] = self.store.latest_news_events(10)
         return report
 
     def poll(self) -> None:
@@ -387,6 +410,22 @@ class LiveService:
                     and report["oi_available"]
                     and (previous is None or previous.get("bias") != report["bias"])
                 ):
+                    if self.groq_client:
+                        explanation = self.groq_client.explain_signal({
+                            "instrument": report["index_name"],
+                            "direction": report["bias"],
+                            "price": report["price"],
+                            "ema9": report["ema9"],
+                            "ema21": report["ema21"],
+                            "rsi": report["rsi"],
+                            "score": report["score"],
+                            "pcr": report["pcr"],
+                            "supporting_reasons": report["reasons"],
+                            "data_fresh": report["data_fresh"],
+                            "oi_available": report["oi_available"],
+                        })
+                        if explanation:
+                            report["groq_explanation"] = explanation
                     alert_key = f"{index_name}:{report['candle_timestamp']}:{report['bias']}"
                     alert_id = self.store.create_alert(
                         alert_key, index_name, self.format_alert(report)
@@ -421,7 +460,13 @@ class LiveService:
             f"Underlying: ₹{report['price']:.2f}\n"
             f"EMA 9/21: ₹{report['ema9']:.2f} / ₹{report['ema21']:.2f}\n"
             f"RSI 14: {report['rsi']:.1f} | Score: {report['score']:+d}/4\n"
-            f"{pcr_line}\n{oi_line}\n\n"
+            f"{pcr_line}\n{oi_line}\n"
+            + (
+                f"\nAI context: {report['groq_explanation'].headline}\n"
+                f"{report['groq_explanation'].explanation}\n"
+                if report.get("groq_explanation") else ""
+            )
+            + "\n"
             "Informational market assessment, not a trade recommendation. "
             "No orders are placed. Validate data and manage risk independently."
         )
@@ -474,7 +519,26 @@ async def run() -> None:
             tick_queue.put_nowait((data, meta))
         loop.call_soon_threadsafe(enqueue)
 
-    service = LiveService(store, status, on_tick, firebase, postgres)
+    def record_groq_usage(usage, estimated_cost):
+        store.record_groq_usage(
+            GROQ_MODEL,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            estimated_cost,
+        )
+
+    groq_client = GroqClient(
+        api_key=GROQ_API_KEY,
+        model=GROQ_MODEL,
+        timeout_seconds=GROQ_TIMEOUT_SECONDS,
+        max_retries=GROQ_MAX_RETRIES,
+        requests_per_minute=GROQ_REQUESTS_PER_MINUTE,
+        input_cost_per_million=GROQ_INPUT_COST_PER_MILLION,
+        output_cost_per_million=GROQ_OUTPUT_COST_PER_MILLION,
+        usage_callback=record_groq_usage,
+    )
+    service = LiveService(store, status, on_tick, firebase, postgres, groq_client)
 
     def status_text() -> str:
         return (
@@ -486,7 +550,7 @@ async def run() -> None:
             f"Polling interval: {POLL_INTERVAL_SECONDS}s"
         )
 
-    application = build_application(TELEGRAM_BOT_TOKEN, store, str(TELEGRAM_ADMIN_ID), status_text)
+    application = build_application(TELEGRAM_BOT_TOKEN, store, str(TELEGRAM_ADMIN_ID), status_text, firebase)
     await application.initialize()
     await application.start()
     if application.updater is None:
@@ -562,9 +626,28 @@ async def run() -> None:
                         "The bot is monitoring NIFTY 50 and BANK NIFTY live. "
                         "Only validated, risk-gated setup alerts will be sent.",
                     )
-                    await deliver_pending_alerts(application, store)
+                    await deliver_pending_alerts(application, store, firebase)
                 await asyncio.to_thread(service.poll)
-                await deliver_pending_alerts(application, store)
+                if groq_client.configured:
+                    reports = store.get_latest_reports(2)
+                    if reports:
+                        summary = groq_client.summarize_market({
+                            "session_date": today,
+                            "market_reports": reports,
+                            "note": "Summarize only these verified report fields. Do not calculate or invent levels.",
+                        })
+                        if summary:
+                            store.create_alert(
+                                f"MARKET_SUMMARY:{today}",
+                                "MARKET",
+                                "🧠 MARKET SUMMARY\n"
+                                f"{summary.summary}\n\n"
+                                f"Supporting: {', '.join(summary.key_supporting_factors) or 'None identified'}\n"
+                                f"Risks: {', '.join(summary.key_risk_factors) or 'None identified'}\n"
+                                f"Uncertainty: {summary.uncertainty}\n"
+                                "Informational only; not a trade recommendation.",
+                            )
+                await deliver_pending_alerts(application, store, firebase)
             else:
                 status["feed"] = "waiting for market hours"
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
@@ -572,7 +655,7 @@ async def run() -> None:
     poll_task = asyncio.create_task(market_loop())
 
     async def news_loop() -> None:
-        extractor = GroqNewsExtractor(GROQ_API_KEY, GROQ_MODEL)
+        extractor = GroqNewsExtractor(client=groq_client)
         while True:
             if NEWS_RSS_FEEDS:
                 for feed_entry in NEWS_RSS_FEEDS:
@@ -624,7 +707,7 @@ async def run() -> None:
         while True:
             data, meta = await tick_queue.get()
             await asyncio.to_thread(service.process_tick, data, meta)
-            await deliver_pending_alerts(application, store)
+            await deliver_pending_alerts(application, store, firebase)
     except asyncio.CancelledError:
         raise
     finally:

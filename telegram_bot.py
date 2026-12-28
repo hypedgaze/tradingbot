@@ -51,6 +51,7 @@ def build_application(
     store: LiveStore,
     admin_id: str,
     status_provider: Callable[[], str],
+    firebase=None,
 ) -> Application:
     application = Application.builder().token(token).build()
 
@@ -66,6 +67,13 @@ def build_application(
             str(chat.id), user.username, user.first_name,
             approved=str(user.id) == admin_id,
         )
+        if firebase:
+            firebase.write("telegram_users", str(chat.id), {
+                "chat_id": str(chat.id),
+                "username": user.username,
+                "first_name": user.first_name,
+                "status": status,
+            })
         if status == "APPROVED":
             await message.reply_text("Access approved. Use /market for the latest analysis.")
             return
@@ -80,6 +88,13 @@ def build_application(
                     InlineKeyboardButton("❌ Reject", callback_data=f"access:REJECTED:{user.id}"),
                 ]
             ])
+            if firebase:
+                firebase.write("pending_access_requests", str(user.id), {
+                    "user_id": str(user.id),
+                    "username": user.username,
+                    "first_name": user.first_name,
+                    "status": "PENDING",
+                })
             await context.bot.send_message(
                 chat_id=admin_id,
                 text=(
@@ -231,6 +246,15 @@ def build_application(
             return
 
         result_text = "approved" if action == "APPROVED" else "rejected"
+        if firebase:
+            firebase.write("telegram_users", requester_id, {
+                "chat_id": requester_id,
+                "status": action,
+            })
+            firebase.write("access_requests", requester_id, {
+                "user_id": requester_id,
+                "status": action,
+            })
         outcome_emoji = "✅" if action == "APPROVED" else "❌"
         await query.edit_message_text(
             f"{outcome_emoji} Access request resolved: {result_text}\nUser ID: {requester_id}",
@@ -260,7 +284,7 @@ def build_application(
     return application
 
 
-async def deliver_pending_alerts(application: Application, store: LiveStore) -> None:
+async def deliver_pending_alerts(application: Application, store: LiveStore, firebase=None) -> None:
     """Retry pending per-user deliveries; Telegram sendMessage is at-least-once."""
     for alert in store.pending_alerts():
         recipients = [user["chat_id"] for user in store.list_users("APPROVED")]
@@ -272,6 +296,25 @@ async def deliver_pending_alerts(application: Application, store: LiveStore) -> 
                 chat_id=delivery["chat_id"], text=delivery["message"]
             )
             store.mark_delivery_sent(delivery["delivery_id"])
+            store.record_alert_history(
+                str(delivery["alert_id"]), delivery["chat_id"], "sent", {"message": delivery["message"]}
+            )
+            if firebase:
+                firebase.write("alert_history", f"{delivery['alert_id']}:{delivery['chat_id']}:sent", {
+                    "alert_id": delivery["alert_id"],
+                    "chat_id": delivery["chat_id"],
+                    "status": "sent",
+                })
         except Exception as error:
             store.mark_delivery_failed(delivery["delivery_id"], type(error).__name__)
+            store.record_alert_history(
+                str(delivery["alert_id"]), delivery["chat_id"], "failed", {"message": delivery["message"]}, type(error).__name__
+            )
+            if firebase:
+                firebase.write("alert_history", f"{delivery['alert_id']}:{delivery['chat_id']}:failed", {
+                    "alert_id": delivery["alert_id"],
+                    "chat_id": delivery["chat_id"],
+                    "status": "failed",
+                    "error": type(error).__name__,
+                })
             logger.warning("Telegram delivery failed (%s).", type(error).__name__)

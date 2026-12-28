@@ -106,6 +106,18 @@ class LiveStore:
                 CREATE INDEX IF NOT EXISTS idx_market_reports
                 ON market_reports(index_name, candle_timestamp, captured_at);
 
+                CREATE TABLE IF NOT EXISTS groq_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    captured_at INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    total_tokens INTEGER NOT NULL,
+                    estimated_cost REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_groq_usage_time
+                ON groq_usage(captured_at);
+
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -284,6 +296,63 @@ class LiveStore:
             )
             return cursor.rowcount == 1
 
+    def record_groq_usage(
+        self,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        estimated_cost: float | None,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO groq_usage
+                   (captured_at,model,prompt_tokens,completion_tokens,total_tokens,estimated_cost)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    int(time.time()),
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    estimated_cost,
+                ),
+            )
+
+    def groq_usage_summary(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT COUNT(*) AS requests,
+                          COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,
+                          COALESCE(SUM(completion_tokens),0) AS completion_tokens,
+                          COALESCE(SUM(total_tokens),0) AS total_tokens,
+                          COALESCE(SUM(estimated_cost),0) AS estimated_cost
+                   FROM groq_usage"""
+            ).fetchone()
+        return dict(row)
+
+    def latest_news_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT event_timestamp,source,source_url,event_hash,event_type,
+                          affected_assets,sentiment,impact_level,summary,confidence,raw_json
+                   FROM news_events ORDER BY event_timestamp DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        events = []
+        for row in rows:
+            event = dict(row)
+            try:
+                event["affected_assets"] = json.loads(event["affected_assets"])
+            except (json.JSONDecodeError, TypeError):
+                event["affected_assets"] = []
+            try:
+                event["raw"] = json.loads(event["raw_json"])
+            except (json.JSONDecodeError, TypeError):
+                event["raw"] = {}
+            events.append(event)
+        return events
+
     def save_report(self, report: dict[str, Any]) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
@@ -374,6 +443,29 @@ class LiveStore:
                         "UPDATE alert_outbox SET status='sent' WHERE id=?",
                         (row["alert_id"],),
                     )
+
+    def record_alert_history(
+        self,
+        alert_key: str,
+        chat_id: str,
+        status: str,
+        payload: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO alert_history
+                   (alert_key,chat_id,sent_at,status,payload_json,error)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    alert_key,
+                    chat_id,
+                    int(time.time()) if status == "sent" else None,
+                    status,
+                    json.dumps(payload or {}, separators=(",", ":")),
+                    error,
+                ),
+            )
 
     def mark_delivery_failed(self, delivery_id: int, error_type: str) -> None:
         with self._connect() as connection:
