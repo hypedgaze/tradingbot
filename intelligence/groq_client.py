@@ -13,7 +13,30 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field, field_validator
 
-logger = logging.getLogger(__name__) 
+logger = logging.getLogger(__name__)
+
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+# api.groq.com sits behind Cloudflare, which rejects urllib's default
+# "Python-urllib/x.y" signature with HTTP 403 (Cloudflare error 1010) before the
+# request ever reaches the API. A declared client name is required.
+USER_AGENT = "fno-intelligence/1.0 (+market-intelligence-service)"
+
+
+def _error_reason(error: urllib.error.HTTPError) -> str:
+    """Return the provider's own error message. Never includes credentials."""
+    try:
+        body = error.read().decode("utf-8", "replace")[:300]
+    except Exception:
+        return "no response body"
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return body.strip() or "no response body"
+    detail = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail.get("code") or body)
+    return str(detail or body)
 
 
 class GroqUsage(BaseModel):
@@ -94,8 +117,8 @@ class GroqClient:
         output_cost_per_million: float = 0.0,
         usage_callback: Callable[[GroqUsage, float | None], None] | None = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("GROQ_API_KEY")
-        self.model = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        self.api_key = api_key if api_key is not None else os.getenv("GROQ_API_KEY")
+        self.model = model or os.getenv("GROQ_MODEL") or DEFAULT_GROQ_MODEL
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.requests_per_minute = max(1, requests_per_minute)
@@ -122,30 +145,65 @@ class GroqClient:
                 time.sleep(wait_seconds)
             self._request_times.append(time.monotonic())
 
+    def _build_payload(
+        self,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        response_model: type[BaseModel],
+        *,
+        native_schema: bool,
+    ) -> dict[str, Any]:
+        """Build a request that constrains the reply to the model's schema.
+
+        Without an explicit schema the model answers in prose or markdown and
+        the provider rejects the completion with json_validate_failed. The
+        native json_schema format is preferred; the json_object format with the
+        schema restated in the prompt is the fallback.
+        """
+        schema = response_model.model_json_schema()
+        if native_schema:
+            strict = dict(schema)
+            strict["additionalProperties"] = False
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": response_model.__name__, "schema": strict},
+            }
+            content = system_prompt
+        else:
+            response_format = {"type": "json_object"}
+            content = (
+                f"{system_prompt}\n\nReturn a single JSON object and nothing else. "
+                f"It must validate against this JSON Schema:\n{json.dumps(schema)}"
+            )
+        return {
+            "model": self.model,
+            "temperature": 0,
+            "response_format": response_format,
+            "messages": [
+                {"role": "system", "content": content},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+        }
+
     def complete_structured(self, system_prompt: str, user_payload: dict[str, Any], response_model: type[BaseModel]) -> BaseModel | None:
         if not self.configured:
             return None
 
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-        }
+        native_schema = True
+        payload = self._build_payload(system_prompt, user_payload, response_model, native_schema=native_schema)
 
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 self._wait_for_rate_limit()
                 request = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
+                    GROQ_ENDPOINT,
                     data=json.dumps(payload).encode("utf-8"),
                     headers={
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
+                        "User-Agent": USER_AGENT,
+                        "Accept": "application/json",
                     },
                     method="POST",
                 )
@@ -179,7 +237,20 @@ class GroqClient:
                 elif 500 <= error.code < 600:
                     delay = min(30.0, 2 ** attempt)
                 else:
-                    logger.warning("Groq request rejected with HTTP %s.", error.code)
+                    reason = _error_reason(error)
+                    if error.code == 400 and native_schema:
+                        # The model or deployment does not accept json_schema;
+                        # restate the schema in the prompt instead of failing.
+                        native_schema = False
+                        payload = self._build_payload(
+                            system_prompt, user_payload, response_model, native_schema=False,
+                        )
+                        logger.info("Groq rejected json_schema; retrying with an in-prompt schema.")
+                        continue
+                    logger.warning(
+                        "Groq request rejected with HTTP %s (%s). Model=%s.",
+                        error.code, reason, self.model,
+                    )
                     return None
                 if attempt < self.max_retries:
                     time.sleep(delay)

@@ -118,6 +118,62 @@ class LiveStore:
                 CREATE INDEX IF NOT EXISTS idx_groq_usage_time
                 ON groq_usage(captured_at);
 
+                CREATE TABLE IF NOT EXISTS service_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_name TEXT NOT NULL,
+                    instrument TEXT,
+                    event_ms INTEGER NOT NULL,
+                    detail_json TEXT,
+                    UNIQUE(event_name, instrument, event_ms)
+                );
+                CREATE INDEX IF NOT EXISTS idx_service_events
+                ON service_events(event_name, instrument, event_ms);
+
+                CREATE TABLE IF NOT EXISTS latency_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    instrument TEXT NOT NULL,
+                    signal_key TEXT NOT NULL,
+                    exchange_event_ms INTEGER,
+                    data_received_ms INTEGER,
+                    candle_completion_ms INTEGER,
+                    analysis_start_ms INTEGER,
+                    analysis_complete_ms INTEGER,
+                    signal_generation_ms INTEGER,
+                    telegram_submission_ms INTEGER,
+                    telegram_response_ms INTEGER,
+                    data_latency_ms INTEGER,
+                    analysis_latency_ms INTEGER,
+                    signal_latency_ms INTEGER,
+                    telegram_latency_ms INTEGER,
+                    total_latency_ms INTEGER,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(instrument, signal_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_latency_records
+                ON latency_records(instrument, created_at);
+
+                CREATE TABLE IF NOT EXISTS opening_session_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    instrument TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    previous_close REAL,
+                    opening_gap_percent REAL,
+                    opening_range_high REAL,
+                    opening_range_low REAL,
+                    current_price REAL,
+                    intrabar_return_percent REAL,
+                    velocity_per_minute REAL,
+                    acceleration REAL,
+                    volume_ratio REAL,
+                    atr_percent REAL,
+                    stage TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(instrument, session_date, created_at)
+                );
+
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -234,6 +290,7 @@ class LiveStore:
                     message TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    signal_generation_ms INTEGER,
                     last_error TEXT
                 );
                 CREATE TABLE IF NOT EXISTS alert_deliveries (
@@ -263,6 +320,14 @@ class LiveStore:
                    value=excluded.value, updated_at=excluded.updated_at""",
                 (int(time.time()),),
             )
+            outbox_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(alert_outbox)")
+            }
+            if "signal_generation_ms" not in outbox_columns:
+                connection.execute(
+                    "ALTER TABLE alert_outbox ADD COLUMN signal_generation_ms INTEGER"
+                )
             delivery_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(alert_deliveries)")
@@ -353,6 +418,112 @@ class LiveStore:
             events.append(event)
         return events
 
+    def record_service_event(
+        self,
+        event_name: str,
+        instrument: str | None,
+        event_ms: int,
+        detail: dict[str, Any] | None = None,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO service_events
+                   (event_name,instrument,event_ms,detail_json)
+                   VALUES (?,?,?,?)""",
+                (
+                    event_name,
+                    instrument,
+                    event_ms,
+                    json.dumps(detail or {}, separators=(",", ":")),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def latest_service_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT event_name,instrument,event_ms,detail_json
+                   FROM service_events ORDER BY event_ms DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        events = []
+        for row in rows:
+            event = dict(row)
+            try:
+                event["detail"] = json.loads(event["detail_json"])
+            except (json.JSONDecodeError, TypeError):
+                event["detail"] = {}
+            events.append(event)
+        return events
+
+    def latest_latency_records(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT instrument,signal_key,exchange_event_ms,data_received_ms,
+                          candle_completion_ms,analysis_start_ms,analysis_complete_ms,
+                          signal_generation_ms,telegram_submission_ms,telegram_response_ms,
+                          data_latency_ms,analysis_latency_ms,signal_latency_ms,
+                          telegram_latency_ms,total_latency_ms
+                   FROM latency_records ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_opening_records(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT instrument,session_date,current_price,opening_gap_percent,
+                          opening_range_high,opening_range_low,intrabar_return_percent,
+                          velocity_per_minute,acceleration,volume_ratio,atr_percent,
+                          stage,direction,reason,confidence,created_at
+                   FROM opening_session_records ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_latency(self, record: dict[str, Any]) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO latency_records
+                   (instrument,signal_key,exchange_event_ms,data_received_ms,candle_completion_ms,
+                    analysis_start_ms,analysis_complete_ms,signal_generation_ms,
+                    telegram_submission_ms,telegram_response_ms,data_latency_ms,
+                    analysis_latency_ms,signal_latency_ms,telegram_latency_ms,total_latency_ms,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    record["instrument"], record["signal_key"],
+                    record.get("exchange_event_ms"), record.get("data_received_ms"),
+                    record.get("candle_completion_ms"), record.get("analysis_start_ms"),
+                    record.get("analysis_complete_ms"), record.get("signal_generation_ms"),
+                    record.get("telegram_submission_ms"), record.get("telegram_response_ms"),
+                    record.get("data_latency_ms"), record.get("analysis_latency_ms"),
+                    record.get("signal_latency_ms"), record.get("telegram_latency_ms"),
+                    record.get("total_latency_ms"), int(time.time() * 1000),
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def record_opening_session(self, record: dict[str, Any]) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO opening_session_records
+                   (instrument,session_date,previous_close,opening_gap_percent,
+                    opening_range_high,opening_range_low,current_price,
+                    intrabar_return_percent,velocity_per_minute,acceleration,
+                    volume_ratio,atr_percent,stage,direction,reason,confidence,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    record["instrument"], record["session_date"], record.get("previous_close"),
+                    record.get("opening_gap_percent"), record.get("opening_range_high"),
+                    record.get("opening_range_low"), record["current_price"],
+                    record["intrabar_return_percent"], record["velocity_per_minute"],
+                    record["acceleration"], record["volume_ratio"], record.get("atr_percent"),
+                    record["stage"], record["direction"], record["reason"],
+                    record["confidence"], int(time.time() * 1000),
+                ),
+            )
+            return cursor.rowcount == 1
+
     def save_report(self, report: dict[str, Any]) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
@@ -384,13 +555,25 @@ class LiveStore:
             ).fetchall()
         return [json.loads(row["report_json"]) for row in rows]
 
-    def create_alert(self, alert_key: str, index_name: str, message: str) -> int | None:
+    def create_alert(
+        self,
+        alert_key: str,
+        index_name: str,
+        message: str,
+        signal_generation_ms: int | None = None,
+    ) -> int | None:
         with self._connect() as connection:
             cursor = connection.execute(
                 """INSERT OR IGNORE INTO alert_outbox
-                   (alert_key, index_name, created_at, message)
-                   VALUES (?, ?, ?, ?)""",
-                (alert_key, index_name, int(time.time()), message),
+                   (alert_key, index_name, created_at, message, signal_generation_ms)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    alert_key,
+                    index_name,
+                    int(time.time()),
+                    message,
+                    signal_generation_ms or int(time.time() * 1000),
+                ),
             )
             if cursor.rowcount != 1:
                 return None
@@ -416,7 +599,8 @@ class LiveStore:
     def pending_deliveries(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT d.id AS delivery_id,d.alert_id,d.chat_id,a.message
+                """SELECT d.id AS delivery_id,d.alert_id,d.chat_id,a.message,a.signal_generation_ms,
+                          a.alert_key,a.index_name
                    FROM alert_deliveries d JOIN alert_outbox a ON a.id=d.alert_id
                          WHERE d.status='pending' AND d.next_attempt_at <= ?
                          ORDER BY d.id LIMIT ?""",

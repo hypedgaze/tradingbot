@@ -12,18 +12,25 @@
 - Independent risk plan validation, ATR stop/target assumptions, spread gating and quantity sizing.
 - Paper-trade lifecycle and stop/target outcome accounting with slippage and brokerage assumptions.
 - Event-driven backtest engine with conservative intrabar stop-first handling and win rate, profit factor, expectancy, average R and drawdown metrics.
-- Centralized Groq client with Pydantic schemas, retries, timeout, rate limiting and usage/cost recording; live connectivity awaits configured credentials.
-- Optional Firebase Firestore mirror for Telegram users, access requests and alert history; SQLite remains authoritative.
+- Centralized Groq client with Pydantic schemas, retries, timeout, rate limiting and usage/cost recording. Live connectivity is verified: a real authenticated structured request succeeds (see VERIFICATION_REPORT.md).
+- Optional Firebase Firestore mirror for Telegram users, access requests and alert history; SQLite remains authoritative. The service account is valid but the Cloud Firestore API is disabled for the project, so the mirror is currently inactive.
 - Groq news extraction into a structured, validated event contract.
 - RSS/Atom official and financial-news ingestion with duplicate hashes.
 - Logistic-regression baseline with chronological train/test split, accuracy and Brier score.
 - Unified multi-factor decision engine with NO_TRADE defaults.
 - Telegram commands, approval workflow, alert outbox, per-recipient delivery and retry backoff.
 - Sahi live quote streaming, 15-minute REST polling and Railway health endpoint.
+- Pre-open Sahi preparation, 30-second opening-window polling, opening-range/gap/velocity/volume stages and `/opening` diagnostics.
+- UTC/IST service-event, alert latency and opening-session record tables.
 - Docker, Railway volume/IaC and GitHub workflow configuration.
+
+- Forward scope on every directional alert: ATR-scaled expected move, first/projected/stretch levels, an explicit invalidation level, and ATM option premium travel from exchange-supplied Greeks.
 
 ## Not yet statistically validated or production-certified
 
+- Exact 9:17 AM first-alert attribution cannot be proven until Railway/Sahi timestamps and Telegram response logs are retained for that session. Component latencies have been measured (see VERIFICATION_REPORT.md); the session-level claim has not been made.
+- Backtesting cannot read stored candles: `LiveStore` has no candle query method.
+- Opening-stage confidence values are fixed constants, not calibrated probabilities.
 - Historical detector/strategy performance.
 - Walk-forward XGBoost/LightGBM model training.
 - Calibrated confidence probabilities from measured outcomes.

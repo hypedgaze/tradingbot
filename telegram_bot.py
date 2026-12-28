@@ -147,6 +147,46 @@ def build_application(
             if qualifying else "No directional assessments in recent reports."
         )
 
+    async def opening(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message, chat = update.effective_message, update.effective_chat
+        if not message or not chat:
+            return
+        if store.user_status(str(chat.id)) != "APPROVED":
+            await message.reply_text("Access is not approved. Use /start to request access.")
+            return
+        openings = store.latest_opening_records(10)
+        latencies = store.latest_latency_records(10)
+        lines = ["⏱️ OPENING-SESSION DIAGNOSTIC"]
+        if openings:
+            for row in openings:
+                lines.append(
+                    f"{row['instrument']} | {row['session_date']} | "
+                    f"{row['stage']} | {row['direction']} | "
+                    f"gap {row['opening_gap_percent']:.2f}% | "
+                    f"velocity {row['velocity_per_minute']:.3f}/min | "
+                    f"volume x{row['volume_ratio']:.2f}" 
+                    if row['opening_gap_percent'] is not None and row['velocity_per_minute'] is not None and row['volume_ratio'] is not None
+                    else f"{row['instrument']} | {row['session_date']} | {row['stage']} | {row['direction']}"
+                )
+        else:
+            lines.append("No opening-session records are available yet.")
+        if latencies:
+            lines.append("\nLatest measured latency:")
+            for row in latencies:
+                parts = [f"{row['instrument']}"]
+                if row['data_latency_ms'] is not None:
+                    parts.append(f"data {row['data_latency_ms']} ms")
+                if row['analysis_latency_ms'] is not None:
+                    parts.append(f"analysis {row['analysis_latency_ms']} ms")
+                if row['telegram_latency_ms'] is not None:
+                    parts.append(f"Telegram {row['telegram_latency_ms']} ms")
+                if row['total_latency_ms'] is not None:
+                    parts.append(f"total {row['total_latency_ms']} ms")
+                lines.append(" | ".join(parts))
+        else:
+            lines.append("No measured latency records are available yet.")
+        await message.reply_text("\n".join(lines))
+
     async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message, chat = update.effective_message, update.effective_chat
         if not message:
@@ -273,7 +313,7 @@ def build_application(
             logger.warning("Could not notify access requester %s (%s).", requester_id, type(error).__name__)
 
     handlers = (
-        ("start", start), ("market", market), ("nifty", nifty),
+        ("start", start), ("market", market), ("opening", opening), ("nifty", nifty),
         ("banknifty", banknifty), ("signals", signals), ("status", status),
         ("admin", admin_help), ("pending", pending), ("users", users),
         ("approve", approve), ("reject", reject), ("revoke", revoke),
@@ -291,14 +331,35 @@ async def deliver_pending_alerts(application: Application, store: LiveStore, fir
         if recipients:
             store.prepare_alert_deliveries(alert["id"], recipients)
     for delivery in store.pending_deliveries():
+        submission_ms = int(__import__("time").time() * 1000)
         try:
             await application.bot.send_message(
                 chat_id=delivery["chat_id"], text=delivery["message"]
             )
+            response_ms = int(__import__("time").time() * 1000)
             store.mark_delivery_sent(delivery["delivery_id"])
+            alert_key = delivery.get("alert_key") or str(delivery["alert_id"])
+            instrument = delivery.get("index_name") or "UNKNOWN"
             store.record_alert_history(
-                str(delivery["alert_id"]), delivery["chat_id"], "sent", {"message": delivery["message"]}
+                alert_key, delivery["chat_id"], "sent", {"message": delivery["message"]}
             )
+            signal_generation_ms = delivery.get("signal_generation_ms")
+            telegram_latency_ms = response_ms - submission_ms
+            total_latency_ms = (
+                response_ms - int(signal_generation_ms)
+                if signal_generation_ms is not None else None
+            )
+            store.record_latency({
+                # The instrument and the signal key must identify the signal,
+                # not the outbox row, or the /opening latency diagnostic cannot
+                # be traced back to a market event.
+                "instrument": instrument,
+                "signal_key": f"{alert_key}:{delivery['chat_id']}",
+                "telegram_submission_ms": submission_ms,
+                "telegram_response_ms": response_ms,
+                "telegram_latency_ms": telegram_latency_ms,
+                "total_latency_ms": total_latency_ms,
+            })
             if firebase:
                 firebase.write("alert_history", f"{delivery['alert_id']}:{delivery['chat_id']}:sent", {
                     "alert_id": delivery["alert_id"],
@@ -308,7 +369,8 @@ async def deliver_pending_alerts(application: Application, store: LiveStore, fir
         except Exception as error:
             store.mark_delivery_failed(delivery["delivery_id"], type(error).__name__)
             store.record_alert_history(
-                str(delivery["alert_id"]), delivery["chat_id"], "failed", {"message": delivery["message"]}, type(error).__name__
+                delivery.get("alert_key") or str(delivery["alert_id"]),
+                delivery["chat_id"], "failed", {"message": delivery["message"]}, type(error).__name__
             )
             if firebase:
                 firebase.write("alert_history", f"{delivery['alert_id']}:{delivery['chat_id']}:failed", {

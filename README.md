@@ -55,7 +55,7 @@ Configuration:
 
 ```dotenv
 GROQ_API_KEY=
-GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_MODEL=openai/gpt-oss-120b
 GROQ_TIMEOUT_SECONDS=30
 GROQ_MAX_RETRIES=3
 GROQ_REQUESTS_PER_MINUTE=30
@@ -69,6 +69,12 @@ FIREBASE_PROJECT_ID=
 FIREBASE_CREDENTIALS_JSON=
 FIREBASE_CREDENTIALS_PATH=
 ```
+
+## Opening-session diagnostics
+
+The application prepares Sahi before 09:15 IST, switches to 30-second polling during the opening window, preloads the first option chain, and records `service_events`, `opening_session_records`, and `latency_records`. Use `/opening` in Telegram for the latest opening-stage and measured latency summary.
+
+The `/opening` command does not reconstruct missing historical timestamps. The exact first-alert latency can only be reported from measurements retained in the deployment database and Railway logs.
 
 ## Automated intelligence features
 
@@ -85,9 +91,24 @@ FIREBASE_CREDENTIALS_PATH=
 
 This is a locally run prototype, not a hosted/monitored production service. The market-bias score is heuristic, the OI thresholds are not calibrated, and backtesting/paper trading have not been completed. A live WebSocket tick stream requires Sahi to approve the API key and the `marketdata.read` permission. Bot API delivery requires the recipient to have started the bot and be approved. Network, Sahi outages, rate limits, malformed or stale data, and market holidays can prevent updates. Never make trading decisions from these assessments alone.
 
-## Implementation status
+## Verification status
+
+See [VERIFICATION_REPORT.md](VERIFICATION_REPORT.md) for the full end-to-end audit:
+what was tested against the live Sahi, Groq, Telegram and Firebase services, what
+passed, what is still blocked, and the defects that were found and corrected.
 
 See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the complete implemented-versus-external checklist.
+
+### Known operational requirements
+
+- Exactly one process may poll Telegram. A second one — commonly a Railway
+  deployment running alongside a local start — is refused by Telegram with
+  HTTP 409. The service detects this, logs a single actionable warning, and
+  continues delivering alerts without command polling.
+- `STRATEGY_ALERTS_ENABLED` must be `true` for signal, opening-stage and tick
+  alerts to be delivered. It is `false` in code by default.
+- Firestore mirroring requires the Cloud Firestore API to be enabled for the
+  configured Google Cloud project. SQLite remains authoritative either way.
 
 ## Railway deployment
 

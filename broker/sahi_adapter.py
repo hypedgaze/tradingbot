@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Callable
 
 from market.contracts import (
@@ -20,6 +21,22 @@ def _epoch_ms_to_utc(value: int) -> datetime:
     return datetime.fromtimestamp(value / 1000, timezone.utc)
 
 
+def _provider_timestamp(raw: dict) -> datetime:
+    value = raw.get("last_trade_time") or raw.get("timestamp")
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if numeric > 10_000_000_000:
+            numeric /= 1000
+        return datetime.fromtimestamp(numeric, timezone.utc)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            pass
+    return utcnow()
+
+
 def _canonical_symbol(company_name: str) -> str:
     name = " ".join((company_name or "").strip().upper().split())
     if name in {"NIFTY BANK", "NIFTY BANK INDEX", "BANK NIFTY"}:
@@ -34,8 +51,15 @@ class SahiProvider:
 
     def __init__(self, api):
         self.api = api
+        # The instrument master holds >115,000 rows. Rebuilding the normalized
+        # tuple on every call cost ~0.3 s and was previously repeated once per
+        # live tick, which starved the tick loop. Normalize once and reuse.
+        self._instruments: tuple[Instrument, ...] | None = None
+        self._by_symbol: dict[str, Instrument] = {}
+        self._by_provider_id: dict[str, Instrument] = {}
+        self._instrument_lock = Lock()
 
-    def get_instruments(self) -> tuple[Instrument, ...]:
+    def _normalize_instruments(self) -> tuple[Instrument, ...]:
         instruments = []
         for row in self.api.get_instruments():
             company_name = row.get("company_name") or row.get("name") or ""
@@ -51,18 +75,34 @@ class SahiProvider:
             ))
         return tuple(instruments)
 
+    def get_instruments(self, *, refresh: bool = False) -> tuple[Instrument, ...]:
+        with self._instrument_lock:
+            if refresh or self._instruments is None:
+                instruments = self._normalize_instruments()
+                by_symbol: dict[str, Instrument] = {}
+                by_provider_id: dict[str, Instrument] = {}
+                for instrument in instruments:
+                    by_symbol.setdefault(instrument.canonical_symbol, instrument)
+                    by_provider_id.setdefault(instrument.provider_instrument_id, instrument)
+                self._instruments = instruments
+                self._by_symbol = by_symbol
+                self._by_provider_id = by_provider_id
+            return self._instruments
+
     def find_instrument(self, canonical_symbol: str) -> Instrument | None:
-        for instrument in self.get_instruments():
-            if instrument.canonical_symbol == canonical_symbol:
-                return instrument
-        return None
+        self.get_instruments()
+        return self._by_symbol.get(canonical_symbol)
+
+    def find_by_provider_id(self, provider_instrument_id) -> Instrument | None:
+        self.get_instruments()
+        return self._by_provider_id.get(str(provider_instrument_id))
 
     def get_quote(self, instrument: Instrument) -> QuoteTick | None:
         response = self.api.get_quotes(int(instrument.provider_instrument_id))
         raw = (response.get("data") or {}).get(instrument.provider_instrument_id)
         if not raw:
             return None
-        source_timestamp = utcnow()
+        source_timestamp = _provider_timestamp(raw)
         ltp = raw.get("last_trade_price")
         bid = raw.get("bid_price") or raw.get("best_bid_price")
         ask = raw.get("ask_price") or raw.get("best_ask_price")
@@ -107,9 +147,11 @@ class SahiProvider:
             )
 
         candles = []
-        for row in rows:
-            if len(row) < 6:
-                continue
+        usable_rows = [row for row in rows if len(row) >= 6]
+        # Sahi appends the still-forming candle last when include_partial is set.
+        # Only that row is incomplete; the earlier rows are closed candles.
+        last_index = len(usable_rows) - 1
+        for index, row in enumerate(usable_rows):
             timestamp_ms, open_raw, high_raw, low_raw, close_raw, volume = row[:6]
             collected_at = utcnow()
             candles.append(Candle(
@@ -123,7 +165,7 @@ class SahiProvider:
                 close=float(close_raw) / 100,
                 volume=int(volume),
                 open_interest=int(row[6]) if include_oi and len(row) > 6 else None,
-                is_complete=not include_partial,
+                is_complete=not (include_partial and index == last_index),
                 source="sahi",
             ))
         return tuple(candles)
