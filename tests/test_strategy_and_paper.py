@@ -94,6 +94,7 @@ class StrategyAndPaperTests(unittest.TestCase):
                      patch("live_alerts.STRATEGY_ALERTS_ENABLED", enabled):
                     service.process_tick(quote, metadata)
                 self.assertEqual(len(store.pending_alerts()), expected_alerts)
+                store.close()
 
     def test_market_hours_rejects_weekend_and_holiday(self):
         ist = ZoneInfo("Asia/Kolkata")

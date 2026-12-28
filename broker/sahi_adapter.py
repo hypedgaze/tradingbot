@@ -58,6 +58,8 @@ class SahiProvider:
         self._by_symbol: dict[str, Instrument] = {}
         self._by_provider_id: dict[str, Instrument] = {}
         self._instrument_lock = Lock()
+        self._expiries: dict[str, tuple[object, tuple[str, ...]]] = {}
+        self._expiry_lock = Lock()
 
     def _normalize_instruments(self) -> tuple[Instrument, ...]:
         instruments = []
@@ -170,9 +172,29 @@ class SahiProvider:
             ))
         return tuple(candles)
 
-    def get_option_expiries(self, instrument: Instrument) -> tuple[str, ...]:
+    def get_option_expiries(
+        self, instrument: Instrument, *, refresh: bool = False
+    ) -> tuple[str, ...]:
+        """Expiry dates for an instrument, cached for the trading day.
+
+        The expiry list changes at most once a day, but it was fetched on
+        every poll. Against the broker's rate limit that is a quarter of each
+        scan's requests spent re-reading a constant, and a 429 costs a full
+        second of retry backoff.
+        """
+        key = str(instrument.provider_instrument_id)
+        today = datetime.now(timezone.utc).date()
+        if not refresh:
+            with self._expiry_lock:
+                cached = self._expiries.get(key)
+            if cached and cached[0] == today:
+                return cached[1]
         response = self.api.get_option_expiries(int(instrument.provider_instrument_id))
-        return tuple(str(expiry) for expiry in (response.get("expiries") or []))
+        expiries = tuple(str(expiry) for expiry in (response.get("expiries") or []))
+        if expiries:
+            with self._expiry_lock:
+                self._expiries[key] = (today, expiries)
+        return expiries
 
     def get_option_chain(self, instrument: Instrument, expiry: str) -> OptionChain | None:
         chain = self.api.get_option_chain(int(instrument.provider_instrument_id), expiry)

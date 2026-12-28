@@ -103,6 +103,7 @@ class MarketContractTests(unittest.TestCase):
             self.assertTrue(store.save_candle(candle))
             self.assertFalse(store.save_candle(candle))
             self.assertTrue(store.save_quote_tick(tick))
+            store.close()
 
 
 if __name__ == "__main__":

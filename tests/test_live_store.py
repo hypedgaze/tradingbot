@@ -12,6 +12,7 @@ class LiveStoreTests(unittest.TestCase):
         self.store = LiveStore(Path(self.temp_dir.name) / "test.db")
 
     def tearDown(self):
+        self.store.close()
         self.temp_dir.cleanup()
 
     def test_reports_are_deduplicated_by_candle(self):

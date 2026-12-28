@@ -6,11 +6,29 @@ import logging
 from collections.abc import Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from database.live_store import LiveStore
 
 logger = logging.getLogger(__name__)
+
+# A pending user who keeps messaging should not be able to flood the
+# administrator, but a request must stay recoverable if a notification is
+# missed or deleted.
+REQUEST_NOTIFY_COOLDOWN_SECONDS = 3600
+
+APPROVED_WELCOME = (
+    "✅ Access approved.\n\n"
+    "You will now receive live market alerts automatically.\n"
+    "Commands: /market, /nifty, /banknifty, /signals, /opening, /status."
+)
 
 
 def _render_report(report: dict) -> str:
@@ -55,13 +73,67 @@ def build_application(
 ) -> Application:
     application = Application.builder().token(token).build()
 
-    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        message, chat, user = update.effective_message, update.effective_chat, update.effective_user
-        if not message or not chat or not user:
-            return
-        if chat.type != "private":
-            await message.reply_text("Please message this bot privately to request access.")
-            return
+    def _request_keyboard(user_id: str) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Approve", callback_data=f"access:APPROVED:{user_id}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"access:REJECTED:{user_id}"),
+        ]])
+
+    async def announce_access_request(
+        context: ContextTypes.DEFAULT_TYPE,
+        user,
+        chat_id: str,
+        *,
+        repeat: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Send the administrator an approve/reject prompt for a pending user."""
+        if not force and not store.claim_access_request_notification(
+            chat_id, REQUEST_NOTIFY_COOLDOWN_SECONDS
+        ):
+            return False
+        username = getattr(user, "username", None)
+        first_name = getattr(user, "first_name", None)
+        full_name = getattr(user, "full_name", None) or first_name or "Unknown"
+        if firebase:
+            firebase.write("pending_access_requests", str(chat_id), {
+                "user_id": str(chat_id),
+                "username": username,
+                "first_name": first_name,
+                "status": "PENDING",
+            })
+        heading = (
+            "🔔 Access request still waiting" if repeat
+            else "🔔 New Telegram access request"
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=(
+                    f"{heading}\n\n"
+                    f"Name: {full_name}\n"
+                    f"Username: @{username or 'none'}\n"
+                    f"User ID: {chat_id}\n\n"
+                    "Approve to let this person use the bot and receive alerts."
+                ),
+                reply_markup=_request_keyboard(str(chat_id)),
+            )
+            return True
+        except Exception as error:
+            logger.warning("Could not notify admin (%s).", type(error).__name__)
+            return False
+
+    async def register_and_announce(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> tuple[str | None, bool]:
+        """Register the sender and prompt the administrator when pending.
+
+        Shared by /start and by any other first message, so a person who simply
+        writes to the bot is registered rather than ignored.
+        """
+        chat, user = update.effective_chat, update.effective_user
+        if not chat or not user:
+            return None, False
         previous_status = store.user_status(str(chat.id))
         status = store.register_user(
             str(chat.id), user.username, user.first_name,
@@ -74,39 +146,79 @@ def build_application(
                 "first_name": user.first_name,
                 "status": status,
             })
+        notified = False
+        if status == "PENDING":
+            notified = await announce_access_request(
+                context, user, str(chat.id),
+                repeat=previous_status == "PENDING",
+            )
+        return status, notified
+
+    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message, chat, user = update.effective_message, update.effective_chat, update.effective_user
+        if not message or not chat or not user:
+            return
+        if chat.type != "private":
+            await message.reply_text("Please message this bot privately to request access.")
+            return
+        previous_status = store.user_status(str(chat.id))
+        status, notified = await register_and_announce(update, context)
         if status == "APPROVED":
-            await message.reply_text("Access approved. Use /market for the latest analysis.")
+            await message.reply_text(
+                APPROVED_WELCOME if previous_status != "APPROVED"
+                else "Access approved. Use /market for the latest analysis."
+            )
             return
         if previous_status == "PENDING":
-            await message.reply_text("Your access request is already PENDING. Please wait for the administrator.")
-            return
-        await message.reply_text("Access request recorded as PENDING. The administrator will review it.")
-        try:
-            keyboard = InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("✅ Approve", callback_data=f"access:APPROVED:{user.id}"),
-                    InlineKeyboardButton("❌ Reject", callback_data=f"access:REJECTED:{user.id}"),
-                ]
-            ])
-            if firebase:
-                firebase.write("pending_access_requests", str(user.id), {
-                    "user_id": str(user.id),
-                    "username": user.username,
-                    "first_name": user.first_name,
-                    "status": "PENDING",
-                })
-            await context.bot.send_message(
-                chat_id=admin_id,
-                text=(
-                    "New Telegram access request\n"
-                    f"User ID: {user.id}\n"
-                    f"Username: @{user.username or 'none'}\n"
-                    f"Name: {user.full_name or 'Unknown'}"
-                ),
-                reply_markup=keyboard,
+            await message.reply_text(
+                "⏳ Your access request is still PENDING.\n"
+                + ("The administrator has been reminded." if notified
+                   else "The administrator has already been notified.")
             )
-        except Exception as error:
-            logger.warning("Could not notify admin (%s).", type(error).__name__)
+            return
+        await message.reply_text(
+            "👋 Access request sent.\n\n"
+            "The administrator has been asked to approve you. "
+            "You will be messaged here as soon as a decision is made, and "
+            "market alerts will start arriving automatically once approved."
+        )
+
+    async def first_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle any private message that is not a known command.
+
+        Without this, a person who writes 'hi' instead of /start is never
+        registered and the administrator never learns they exist.
+        """
+        message, chat, user = update.effective_message, update.effective_chat, update.effective_user
+        if not message or not chat or not user or chat.type != "private":
+            return
+        previous_status = store.user_status(str(chat.id))
+        status, notified = await register_and_announce(update, context)
+        if status == "APPROVED":
+            if previous_status != "APPROVED":
+                await message.reply_text(APPROVED_WELCOME)
+            else:
+                await message.reply_text(
+                    "Commands: /market, /nifty, /banknifty, /signals, /opening, /status."
+                )
+            return
+        if status == "REJECTED":
+            await message.reply_text(
+                "Your access request was rejected. Contact the administrator for assistance."
+            )
+            return
+        if previous_status == "PENDING":
+            await message.reply_text(
+                "⏳ Your access request is still PENDING. "
+                + ("The administrator has been reminded." if notified
+                   else "The administrator has already been notified.")
+            )
+            return
+        await message.reply_text(
+            "👋 Access request sent.\n\n"
+            "The administrator has been asked to approve you. "
+            "You will be messaged here as soon as a decision is made."
+        )
 
     async def market(
         update: Update,
@@ -219,7 +331,25 @@ def build_application(
         )
 
     async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await list_users(update, "PENDING")
+        """List pending requests, each with its own approve/reject buttons."""
+        message = update.effective_message
+        if not message:
+            return
+        if not _is_admin(update, admin_id):
+            await message.reply_text("Administrator only.")
+            return
+        rows = store.list_users("PENDING")
+        if not rows:
+            await message.reply_text("No pending access requests.")
+            return
+        await message.reply_text(f"{len(rows)} pending access request(s):")
+        for row in rows:
+            await message.reply_text(
+                f"Name: {row['first_name'] or 'Unknown'}\n"
+                f"Username: @{row['username'] or 'none'}\n"
+                f"User ID: {row['chat_id']}",
+                reply_markup=_request_keyboard(str(row["chat_id"])),
+            )
 
     async def users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await list_users(update, None)
@@ -304,9 +434,9 @@ def build_application(
             await context.bot.send_message(
                 chat_id=requester_id,
                 text=(
-                    "Your access request was approved. Use /market, /nifty, /banknifty, /signals and /status."
-                    if action == "APPROVED"
-                    else "Your access request was rejected. Contact the administrator for assistance."
+                    APPROVED_WELCOME if action == "APPROVED"
+                    else "❌ Your access request was rejected. "
+                         "Contact the administrator for assistance."
                 ),
             )
         except Exception as error:
@@ -321,6 +451,12 @@ def build_application(
     for command, handler in handlers:
         application.add_handler(CommandHandler(command, handler))
     application.add_handler(CallbackQueryHandler(access_callback, pattern=r"^access:"))
+    # Registered last and in a later group so every command keeps priority: this
+    # only sees private messages that no command handled.
+    application.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, first_contact),
+        group=1,
+    )
     return application
 
 

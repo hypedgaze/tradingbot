@@ -298,12 +298,13 @@ class DeliveryAttributionTests(unittest.TestCase):
                 "SELECT alert_key, chat_id, status FROM alert_history")]
             self.assertEqual(len(history), 1)
             self.assertEqual(history[0]["alert_key"], "NIFTY:1798400000000:BULLISH")
+            connection.close()
             self.assertEqual(history[0]["status"], "sent")
 
             latency = store.latest_latency_records(5)
             self.assertTrue(latency)
             self.assertEqual(latency[0]["instrument"], "NIFTY")
-            connection.close()
+            store.close()
 
 
 class TelegramConflictHandlingTests(unittest.TestCase):
@@ -380,6 +381,7 @@ class PollResilienceTests(unittest.TestCase):
             service.provider = _Boom()
             service.poll()  # must not raise
             self.assertEqual(status["feed"], "degraded")
+            store.close()
 
     def test_scan_index_reports_none_without_a_connection(self):
         from live_alerts import LiveService
@@ -387,3 +389,4 @@ class PollResilienceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             service = LiveService(LiveStore(Path(temp_dir) / "none.db"), {"feed": "x"})
             self.assertIsNone(service.scan_index("NIFTY", "Nifty 50"))
+            service.store.close()

@@ -39,6 +39,7 @@ class DetectorEngineTests(unittest.TestCase):
             detections = build_default_registry().run(CANDLES)
             saved = store.save_detections("NIFTY", "15m", 1766908800000, detections)
             self.assertGreater(saved, 0)
+            store.close()
 
 
 if __name__ == "__main__":

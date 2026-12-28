@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,25 +14,82 @@ from typing import Any, Iterable, Iterator
 from market.contracts import Candle, QuoteTick
 
 
+logger = logging.getLogger("fno.store")
+
+
 class LiveStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
         self._initialize()
+
+    def _open(self) -> sqlite3.Connection:
+        # Each thread uses only its own connection; close() is the one call
+        # that crosses threads, and the default guard rejects it as a
+        # ProgrammingError, which silently leaked every connection.
+        connection = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        # synchronous is a per-connection setting, unlike journal_mode, which
+        # the database file remembers. Setting it only in _initialize left every
+        # later connection on the FULL default, fsyncing on each commit.
+        connection.execute("PRAGMA synchronous = NORMAL")
+        with self._connections_lock:
+            self._connections.append(connection)
+        return connection
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
+        """Yield this thread's connection, committing on success.
+
+        Opening and closing a connection per operation cost about 95 ms in
+        close alone, because closing the last connection checkpoints the WAL.
+        One connection per thread keeps the existing commit-per-operation
+        semantics while removing that cost. No store method opens a connection
+        inside another's block, so reuse cannot collapse a nested transaction.
+        """
+        connection = getattr(self._local, "connection", None)
+        if connection is None:
+            connection = self._open()
+            self._local.connection = connection
         try:
             yield connection
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-        finally:
-            connection.close()
+
+    def close(self) -> None:
+        """Close every connection this store has opened, on any thread.
+
+        Windows will not delete a database file while a handle is open, so
+        tests and shutdown paths need all of them released, not just the
+        caller's.
+        """
+        with self._connections_lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        for connection in connections:
+            try:
+                connection.close()
+            except sqlite3.Error as error:
+                logger.warning("Could not close a database connection: %s", error)
+        self._local = threading.local()
+
+    def __enter__(self) -> "LiveStore":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -335,6 +394,14 @@ class LiveStore:
             if "next_attempt_at" not in delivery_columns:
                 connection.execute(
                     "ALTER TABLE alert_deliveries ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0"
+                )
+            user_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(telegram_users)")
+            }
+            if "request_notified_at" not in user_columns:
+                connection.execute(
+                    "ALTER TABLE telegram_users ADD COLUMN request_notified_at INTEGER NOT NULL DEFAULT 0"
                 )
 
     def save_news_event(self, event_hash: str, event: dict[str, Any]) -> bool:
@@ -773,6 +840,34 @@ class LiveStore:
             ).fetchone()
         return str(row["status"])
 
+    def get_user(self, chat_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT chat_id,username,first_name,status,registered_at,updated_at,
+                          request_notified_at
+                   FROM telegram_users WHERE chat_id=?""",
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def claim_access_request_notification(self, chat_id: str, cooldown_seconds: int = 3600) -> bool:
+        """Return True when the administrator should be told about this request.
+
+        A pending user who makes contact again should be re-announced, otherwise
+        a notification the administrator missed or deleted leaves the request
+        reachable only by typing the user id by hand. The cooldown stops a user
+        who repeatedly messages the bot from flooding the administrator.
+        """
+        now = int(time.time())
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE telegram_users SET request_notified_at=?
+                   WHERE chat_id=? AND status='PENDING'
+                     AND request_notified_at <= ?""",
+                (now, chat_id, now - max(0, cooldown_seconds)),
+            )
+            return cursor.rowcount == 1
+
     def user_status(self, chat_id: str) -> str | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -844,6 +939,47 @@ class LiveStore:
                 ),
             )
             return cursor.rowcount == 1
+
+    def save_candles(self, candles: Iterable[Candle]) -> int:
+        """Persist many candles in one transaction.
+
+        Saving candles one at a time opened, committed and closed a connection
+        per candle, which cost about 230 ms each and dominated a scan. The
+        insert semantics are unchanged: duplicates are still ignored, and the
+        return value is the number of rows actually written.
+        """
+        rows = []
+        for candle in candles:
+            instrument = candle.instrument
+            rows.append((
+                instrument.canonical_symbol,
+                instrument.provider_symbol,
+                instrument.provider_instrument_id,
+                instrument.exchange,
+                candle.timeframe,
+                int(candle.source_timestamp.timestamp() * 1000),
+                int(candle.collected_at.timestamp() * 1000),
+                candle.open,
+                candle.high,
+                candle.low,
+                candle.close,
+                candle.volume,
+                candle.open_interest,
+                1 if candle.is_complete else 0,
+                candle.source,
+            ))
+        if not rows:
+            return 0
+        with self._connect() as connection:
+            cursor = connection.executemany(
+                """INSERT OR IGNORE INTO market_candles
+                   (canonical_symbol,provider_symbol,provider_instrument_id,exchange,timeframe,
+                    source_timestamp,collected_at,open,high,low,close,volume,open_interest,
+                    is_complete,source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+            return cursor.rowcount
 
     def save_detections(
         self,

@@ -99,6 +99,39 @@ passed, what is still blocked, and the defects that were found and corrected.
 
 See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the complete implemented-versus-external checklist.
 
+## Access approval
+
+Nobody can use the bot or receive alerts until the administrator approves them.
+
+1. A person contacts the bot — either `/start` or any plain private message.
+   They are registered as `PENDING` and told their request was sent.
+2. The administrator receives a prompt naming the person, with two buttons:
+   **✅ Approve** and **❌ Reject**.
+3. Pressing a button resolves the request, edits the prompt to show the outcome,
+   and messages the person. An approved person starts receiving alerts from the
+   next alert onwards; nothing already sent is backfilled.
+
+Details:
+
+- Only the configured `TELEGRAM_ADMIN_ID` can press the buttons. Anyone else gets
+  "Administrator only." and the request stays pending.
+- A request can only be resolved once; a second press reports the existing state.
+- If a pending person makes contact again the administrator is reminded, at most
+  once an hour per person, so a notification that was missed or deleted stays
+  recoverable. The reminder carries the same buttons.
+- `/pending` lists every waiting request, each with its own approve/reject
+  buttons, so requests can always be resolved without typing a user id.
+- `/approve ID`, `/reject ID` and `/revoke ID` remain available.
+- A rejected person who contacts the bot again becomes `PENDING` for review.
+- Group messages register nobody; access is private-chat only.
+
+**This requires Telegram polling.** Incoming updates are only read when this
+instance polls, so `/start` and the buttons do nothing unless
+`TELEGRAM_POLLING_MODE=true` on **exactly one** running instance. Telegram serves
+`getUpdates` to one consumer per bot token: a second one is refused with HTTP 409.
+The service detects this at startup, says so plainly, and keeps delivering
+outgoing alerts without command polling.
+
 ### Known operational requirements
 
 - Exactly one process may poll Telegram. A second one — commonly a Railway

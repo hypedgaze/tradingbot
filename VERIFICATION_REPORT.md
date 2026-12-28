@@ -151,7 +151,7 @@ score but is not wired to anything.
 | Bot authentication | **PASS** | `getMe` → `@tradeintell_bot`, id 8989573514 |
 | Admin ID configuration | **PASS** | `1227847764`, numeric, validated at startup |
 | Multiple user support | **PASS** | per-recipient `alert_deliveries` rows with `UNIQUE(alert_id, chat_id)` |
-| User approval logic | **PASS** | PENDING → APPROVED/REJECTED; only PENDING can be resolved; admin-only callbacks |
+| User approval logic | **PASS → EXTENDED** | PENDING → APPROVED/REJECTED; only PENDING can be resolved; admin-only callbacks. Three gaps closed after the audit — see §10 |
 | **Alert delivery (real)** | **PASS** | 2 test alerts delivered; `sendMessage` 465 ms and 496 ms |
 | Duplicate-alert prevention | **PASS** | duplicate `create_alert` returned `None`; `alert_key` is UNIQUE |
 | Cooldown / retry | **PASS** | `next_attempt_at` backoff on failure |
@@ -501,4 +501,134 @@ Telegram response time.
 5. **Decide on `risk/engine.py`** — if you want true position sizing in alerts,
    it needs your lot size and account-risk figures.
 
+---
+
+## 10. Access approval (added after the audit)
+
+The approve/reject button flow already existed and was verified working:
+`/start` → admin prompt with ✅/❌ → approval → the person joins the alert
+recipients. Three gaps were found by driving the real handlers and were closed:
+
+| Gap | Behaviour before | Now |
+|---|---|---|
+| Only `/start` registered anyone | A person who wrote "hi" was silently ignored and the admin never learned they existed | A private-chat `MessageHandler` in a later group registers them and prompts the admin; commands keep priority |
+| No reminder | A pending person re-contacting produced no admin notification, so a missed or deleted prompt left the request reachable only by typing the user id | The admin is reminded, at most once an hour per person, with the same buttons. The cooldown is stored in `telegram_users.request_notified_at` so it survives a restart |
+| `/pending` had no buttons | Plain text; the admin had to type `/approve ID` | One message per request, each with its own approve/reject buttons |
+
+Covered by 22 tests in `tests/test_access_approval.py`, including: only the admin
+may press the buttons, a resolved request cannot be resolved twice, malformed
+callback data is refused, group messages register nobody, unapproved and rejected
+users cannot read market data, and approval takes effect for the next alert but
+does not backfill. The schema migration was applied to the live database with
+`integrity_check = ok` and no data loss.
+
+**Dependency:** this needs Telegram polling, which is currently blocked by the
+competing poller in §3.9. Verified at startup: the service detects the conflict
+and reports that access requests and the buttons will not work until the other
+poller is stopped.
+
+---
+
 No order-placement capability was added. The service remains read-only.
+
+---
+
+## 11. Round three: opening latency, holding periods, reasoning depth, speed
+
+### 11.1 The 9:17 delay was NOT fixed by the first round — now it is, in simulation
+
+`service_events` spans only `2026-12-29 00:14 → 00:48 IST` and holds **zero events
+in the 09:00–10:00 IST window**. The original 9:17 alert is not recorded anywhere,
+so there is nothing to diff against. I therefore reconstructed the opening
+minute by minute against the code as it stood, which showed three blockers:
+
+| Clock | Behaviour before |
+|---|---|
+| 09:15:00–09:15:59 | `ValueError: No completed candles available` — caught by `poll()`, which nulled `self.api` and forced a reconnect, killing the healthy 15-minute path too |
+| up to ~09:18 | acceleration needed **three completed 1-minute candles**, so no stage could fire |
+| 09:15–09:20 | `volume_ratio` pinned at exactly 1.00 by `MIN_VOLUME_BASELINE_CANDLES = 5` |
+
+Together these made a pre-09:18 alert impossible. That is consistent with the
+9:17 alert you received, though it does not prove that specific case.
+
+`market/opening_session.py` was rewritten to measure the opening in seconds
+rather than in completed candles. Three further defects surfaced during the
+rewrite and were each fixed:
+
+- volume rate was unstable in the first seconds of a candle → `MIN_FORMING_SECONDS_FOR_VOLUME_RATE`
+- volume expansion alone produced a directional CONFIRMATION with **zero price movement** → `MIN_DIRECTIONAL_MOVE_PERCENT`
+- the stage flickered NO_TRADE↔CONFIRMATION every minute because `intrabar_return` reset at each candle open → momentum is now measured over a rolling time window
+
+After the rewrite the same simulation gives a first actionable stage at
+**09:15:20**, stable through 09:19 with no flicker.
+
+**This is a simulation, not a live session.** The claim is that the code no
+longer *structurally prevents* an alert before 09:18. It is not a measurement of
+a real 09:15 open. That measurement can only be taken on a trading day.
+
+### 11.2 How long to hold — `analysis/persistence.py` (new)
+
+Every alert now carries a holding window derived from five independent limits,
+and names which one binds:
+
+| Limit | Source |
+|---|---|
+| Time to target | expected move ÷ realised pace |
+| Realised run length | median and max length of same-direction runs in today's tape |
+| Momentum half-life | time for the current pace to halve, when it is decaying |
+| Theta breakeven | projected premium gain ÷ theta per minute |
+| Session square-off | 15:15 IST |
+
+If the binding limit bites **before** the first objective is reached, the alert
+says so explicitly and tells the reader to skip or size down rather than
+presenting a window. A three-minute window under a seven-minute objective is
+advice to exit with nothing, and is now labelled as such.
+
+Nothing here forecasts. Run length is a statement about what has already
+happened; the alert says so in its last line.
+
+### 11.3 Reasoning depth — `analysis/evidence.py` (new)
+
+Each alert is backed by an explicit ledger: every observation with its source,
+sorted into **for**, **against**, **neutral** and **not available**. Conviction
+is derived from weighted agreement and the breadth of evidence, replacing the
+fixed constants flagged in §6. Four conditions veto a signal outright: stale
+data, no direction, no decisive evidence, and evidence net against the
+direction. The ledger is also what Groq now reasons over, instead of a handful
+of loose numbers.
+
+Multi-timeframe agreement was added by folding the 15-minute candles already in
+hand into hourly ones — a genuine second timeframe at zero extra network cost.
+
+### 11.4 Speed — measured, not assumed
+
+Profiling a live scan found the bottleneck was never the network:
+
+| Fix | Before | After |
+|---|---|---|
+| Per-candle transactions → one bulk write | 44,194 ms / 200 candles | 164 ms (**269×**) |
+| Whole scan, dominated by the above | 27,491 ms | ~1,500 ms |
+| `PRAGMA synchronous` applied per connection | silently `FULL` | `NORMAL` |
+| Connection reuse per thread | ~95 ms per close in WAL checkpoints | removed from the profile |
+| Option expiry list cached for the day | fetched every poll | fetched once |
+
+After these, SQLite no longer appears in the profile at all. The remaining cost
+is the broker's **rate limiter**: roughly 2.4 HTTP 429 retries per poll cycle,
+each costing a one-second backoff.
+
+**Concurrent index scans were measured and rejected as the default.** Running
+both indices together gave 2137 ms per cycle against 2184 ms sequentially — a 2%
+gain — while rate-limit retries rose from 5 to 8 over four cycles. The limiter,
+not the round trip, is the constraint, so concurrency mostly converts saved
+wall-clock into 429 backoff. It is available behind `CONCURRENT_SCANS=true` for
+an account where that trade differs.
+
+One regression was introduced and caught during this work: the first concurrent
+version swallowed scan exceptions, so a failing provider no longer marked the
+feed degraded and `/health` reported healthy while every scan failed. Failures
+are now raised where `poll()` sees them, and a test pins it.
+
+### 11.5 Test count
+
+150 → **181**, all passing. New files: `tests/test_persistence.py` (32),
+`tests/test_evidence.py` (23), `tests/test_performance_regressions.py` (28).

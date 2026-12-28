@@ -41,6 +41,7 @@ class LiveServiceTests(unittest.TestCase):
             alert = store.pending_alerts()[0]
             self.assertIn("NIFTY BULLISH", alert["message"])
             self.assertIn("live quote tick", alert["message"])
+            store.close()
 
     def test_nse_market_session_window_and_weekend(self):
         ist = ZoneInfo("Asia/Kolkata")
