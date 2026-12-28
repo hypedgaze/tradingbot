@@ -3,5 +3,9 @@
   "private": true,
   "devDependencies": {
     "railway": "latest"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "firebase-admin": "^13.10.0"
   }
 }
